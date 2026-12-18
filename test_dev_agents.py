@@ -377,7 +377,8 @@ class DevAgentsTest(unittest.TestCase):
             result = subprocess.run([yarn, "--cwd", str(web), "run", "build"], cwd=self.repo,
                                     env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+            # Yarn v1 prints its elapsed-time footer after the script output.
+            self.assertIn("true", result.stdout.strip().splitlines(), result.stdout)
         else:
             entry = self.root / "yarn.js"
             entry.write_text('console.log(Boolean(process.env.DEV_AGENTS_HEAVY_OWNER));')
