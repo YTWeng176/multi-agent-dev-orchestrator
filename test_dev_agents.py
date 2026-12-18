@@ -178,6 +178,7 @@ class DevAgentsTest(unittest.TestCase):
         first = self.wait_for(read_only, {"done"})
         argv = json.loads(pathlib.Path(first["log"]).read_text().splitlines()[0])["argv"]
         self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+        self.assertIn("allow_login_shell=false", argv)
         self.resume(read_only, "只读续接")
         final = self.wait_for(read_only, {"done"})
         self.assertTrue(final["read_only"])
@@ -256,7 +257,9 @@ class DevAgentsTest(unittest.TestCase):
         self.git("add", "large.bin")
         self.git("-c", "commit.gpgsign=false", "commit", "-qm", "Archive input")
         for pipeline in ("tar -cf - large.bin | tar -xf - -C out",
-                         "git archive HEAD | tar --extract --file=- -C out"):
+                         "git archive HEAD | tar --extract --file=- -C out",
+                         "tar -cf - large.bin | tar -xf /dev/stdin -C out",
+                         "tar -cf - large.bin | tar -xf /dev/fd/0 -C out"):
             with self.subTest(pipeline=pipeline):
                 output = self.repo / "out"
                 output.mkdir(exist_ok=True)
@@ -271,6 +274,51 @@ class DevAgentsTest(unittest.TestCase):
                         os.killpg(proc.pid, signal.SIGKILL)
                         proc.communicate(timeout=5)
                 (output / source.name).unlink()
+
+    def test_archive_from_redirected_regular_file_still_waits(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        source = self.repo / "input.txt"
+        source.write_text("regular archive input")
+        output = self.repo / "out"
+        output.mkdir()
+        subprocess.run(["/usr/bin/tar", "-cf", "archive.tar", source.name], cwd=self.repo, check=True)
+        marker = self.root / "occupied"
+        runner = str(SCRIPT.with_name("resource_gate.py"))
+        holder = subprocess.Popen([sys.executable, runner, sys.executable, "-c",
+                                   f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(30)"],
+                                  cwd=self.repo, env=env, start_new_session=True)
+        extract = None
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            with (self.repo / "archive.tar").open("rb") as archive:
+                extract = subprocess.Popen(["tar", "-xf", "-", "-C", "out"], cwd=self.repo,
+                                           env=env, stdin=archive, stderr=subprocess.PIPE, start_new_session=True)
+                time.sleep(0.3)
+                self.assertIsNone(extract.poll())
+                self.assertFalse((output / source.name).exists())
+                holder.kill()
+                holder.wait(timeout=5)
+                _, errors = extract.communicate(timeout=15)
+                self.assertEqual(extract.returncode, 0, errors)
+                self.assertIn("等待资源名额".encode(), errors)
+                self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
+        finally:
+            for proc in (holder, extract):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+    def test_disabling_resource_guard_keeps_codex_login_shell_configuration(self):
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"enabled": False}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        state = self.start("资源调度关闭", "测试", "--wait")
+        argv = json.loads(pathlib.Path(state["log"]).read_text().splitlines()[0])["argv"]
+        self.assertNotIn("allow_login_shell=false", argv)
 
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证原 PID 的取消")
     def test_node_pid_cancellation_during_admission_and_execution(self):

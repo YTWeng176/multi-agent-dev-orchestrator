@@ -275,6 +275,12 @@ def execute(argv, env=None):
 def reads_archive_stream(name, args):
     # The producer owns admission in a streaming pipeline. A consumer must be
     # able to start even when that producer holds the only heavy slot.
+    try:
+        stdin = os.fstat(0)
+    except OSError:
+        return False
+    if not (stat.S_ISFIFO(stdin.st_mode) or stat.S_ISSOCK(stdin.st_mode)):
+        return False
     if name == "zip":
         return "-@" in args or "-" in args[1:]
     reading = False
@@ -295,10 +301,11 @@ def reads_archive_stream(name, args):
                 archive = attached or following
     if not reading:
         return False
-    if archive is not None:
-        return archive == "-"
+    if archive in (None, "-", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+        return True
     try:
-        return stat.S_ISFIFO(os.fstat(0).st_mode)
+        source = os.stat(archive)
+        return (source.st_dev, source.st_ino) == (stdin.st_dev, stdin.st_ino)
     except OSError:
         return False
 

@@ -508,7 +508,11 @@ def create_worktree(state):
 
 def codex_command(folder, state):
     worktree = Path(state["worktree"])
-    argv = [binary("codex"), "-a", "never", "exec"]
+    argv = [binary("codex"), "-a", "never"]
+    if resource_limits(SETTINGS)["enabled"]:
+        # A login shell can reorder PATH after the worker injects the shims.
+        argv += ["-c", "allow_login_shell=false"]
+    argv.append("exec")
     sandbox = "read-only" if state["read_only"] else CODEX_IMPLEMENTATION_SANDBOX
     if not state["read_only"] and sandbox not in {"workspace-write", "danger-full-access"}:
         raise ValueError("codex_implementation_sandbox 配置无效")
