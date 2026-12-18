@@ -508,7 +508,7 @@ def create_worktree(state):
 
 def codex_command(folder, state):
     worktree = Path(state["worktree"])
-    argv = [binary("codex"), "-a", "never"]
+    argv = [binary("codex")]
     if resource_limits(SETTINGS)["enabled"]:
         # A login shell can reorder PATH after the worker injects the shims.
         argv += ["-c", "allow_login_shell=false"]
@@ -516,13 +516,16 @@ def codex_command(folder, state):
     sandbox = "read-only" if state["read_only"] else CODEX_IMPLEMENTATION_SANDBOX
     if not state["read_only"] and sandbox not in {"workspace-write", "danger-full-access"}:
         raise ValueError("codex_implementation_sandbox 配置无效")
+    # Codex CLI 0.179.0 的 exec 未把顶层 -a 传递到实际会话。
+    # 在新建和续接的子命令中显式设置现有无人值守审批策略。
+    approval = ["-c", 'approval_policy="never"']
     output = ["--json", "-o", str(folder / "result.md")]
     if state.get("round", 1) > 1:
         check_resume_worktree(state)
-        argv += ["resume", "-c", f'sandbox_mode="{sandbox}"', *output, "--", state["session_id"], "-"]
+        argv += ["resume", *approval, "-c", f'sandbox_mode="{sandbox}"', *output, "--", state["session_id"], "-"]
     else:
         create_worktree(state)
-        argv += ["-s", sandbox, "-C", str(worktree), *output, "-"]
+        argv += [*approval, "-s", sandbox, "-C", str(worktree), *output, "-"]
     return argv, worktree
 
 
@@ -705,20 +708,40 @@ def claude_response(job):
     return response
 
 
-def collect_result(job, backend, outcome):
+def collect_result(job, state, outcome):
+    backend = state["backend"]
     if backend == "codex":
+        completed = False
+        tool_executed = False
         with (job / "events.log").open(encoding="utf-8", errors="replace") as events:
             for line in events:
-                if '"thread.started"' in line:
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(event, dict) and event.get("type") == "thread.started":
-                        session_id = event.get("thread_id")
-                        if isinstance(session_id, str) and session_id.strip():
-                            outcome["session_id"] = session_id
-                        break
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "thread.started":
+                    session_id = event.get("thread_id")
+                    if isinstance(session_id, str) and session_id.strip():
+                        outcome["session_id"] = session_id
+                elif event.get("type") == "turn.completed":
+                    completed = True
+                elif event.get("type") == "item.completed":
+                    item = event.get("item")
+                    if isinstance(item, dict) and item.get("type") in {
+                        "command_execution", "tool_call", "mcp_tool_call", "file_change", "web_search",
+                    }:
+                        tool_executed = True
+        if outcome["status"] == "done":
+            with (job / "stderr.log").open(encoding="utf-8", errors="replace") as errors:
+                approval_warning = any("This thread is configured to ask a human for approval" in line for line in errors)
+            if approval_warning:
+                outcome.update(status="failed", error="Codex 实际审批策略仍要求人工审批，请核对本轮日志和工作区后续接")
+            elif not completed or not outcome.get("session_id"):
+                outcome.update(status="failed", error="Codex 已退出，缺少会话或结束事件，请查看日志")
+            elif not state["read_only"] and not tool_executed:
+                outcome.update(status="failed", error="Codex 实施轮次未产生工具执行事件，请核对结果并续接原任务")
     elif backend == "claude" and outcome["status"] == "failed" and not outcome.get("error"):
         try:
             response = claude_response(job)
@@ -742,7 +765,7 @@ def collect_result(job, backend, outcome):
             outcome["session_id"] = response.get("session_id")
 
     result = job / "result.md"
-    if outcome["status"] == "done" and (not result.is_file() or not result.stat().st_size):
+    if outcome["status"] == "done" and (not result.is_file() or not result.read_text(encoding="utf-8").strip()):
         outcome.update(status="failed", error="进程已退出，结果文件为空，请查看日志")
 
 
@@ -766,7 +789,7 @@ def worker(job, lease_fd):
                 return
             update(job, state, status="running")
             outcome = run_child(folder, state, argv, worktree)
-            collect_result(folder, state["backend"], outcome)
+            collect_result(folder, state, outcome)
             if state.get("round", 1) > 1 and outcome.get("session_id", state["session_id"]) != state["session_id"]:
                 outcome.pop("session_id")
                 outcome.update(status="failed", error="执行 Agent 返回的会话与原任务不一致")

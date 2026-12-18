@@ -104,6 +104,8 @@ dev-agents run-heavy -- python3 package.py
 
 Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用 `read-only`。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 
+调度器在 `codex exec` 和 `codex exec resume` 各自的子命令中显式设置审批策略，避免 CLI 版本差异导致后台任务仍需人工审批。如果实际会话报出人工审批警告、缺少结束事件，或实施轮次没有工具执行事件，调度器将报告失败并保留原会话、工作区以及结果，供核对后续接。只读交叉评议可以直接基于已提供材料给出文字结论。
+
 ## 开发与测试
 
 ```bash

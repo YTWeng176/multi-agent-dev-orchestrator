@@ -65,6 +65,8 @@ class DevAgentsTest(unittest.TestCase):
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("实现结果：" + message)
             print(json.dumps({"type":"fixture.argv","argv":sys.argv}))
             print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"command_execution","exit_code":0}}))
+            print(json.dumps({"type":"turn.completed"}))
         """)
         self.addCleanup(self.cleanup_jobs)
 
@@ -167,6 +169,64 @@ class DevAgentsTest(unittest.TestCase):
         self.assertIn("第一轮", pathlib.Path(first["result"]).read_text())
         self.assertNotIn("补测试", pathlib.Path(first["result"]).read_text())
         self.assertTrue(pathlib.Path(first["log"]).is_file())
+
+    def test_codex_approval_override_is_scoped_to_exec_and_resume(self):
+        for sandbox in ("read-only", "danger-full-access"):
+            with self.subTest(sandbox=sandbox):
+                options = ("--read-only",) if sandbox == "read-only" else ()
+                first = self.start("审批策略验证", "第一轮", *options, "--wait")
+                argv = json.loads(pathlib.Path(first["log"]).read_text().splitlines()[0])["argv"]
+                self.assertIn('approval_policy="never"', argv[argv.index("exec") + 1:])
+                self.assertEqual(argv[argv.index("-s") + 1], sandbox)
+                second = self.resume(first["id"], "第二轮", "--wait")
+                argv = json.loads(pathlib.Path(second["log"]).read_text().splitlines()[0])["argv"]
+                self.assertIn('approval_policy="never"', argv[argv.index("resume") + 1:])
+                self.assertIn(f'sandbox_mode="{sandbox}"', argv[argv.index("resume") + 1:])
+                self.assertEqual(second["session_id"], first["session_id"])
+
+    def test_codex_implementation_with_no_tools_is_not_reported_done(self):
+        self.fake("codex", """
+            import json, pathlib, sys
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("尚未执行实际操作")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"尚未执行实际操作"}}))
+            print(json.dumps({"type":"turn.completed","usage":{"reasoning_output_tokens":0}}))
+        """)
+        job = self.start("空退实施")
+        state = self.wait_for(job["id"], {"done", "failed"})
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("工具", state["error"])
+        self.assertEqual(state["session_id"], "fixture-thread")
+        self.assertIn("尚未执行", pathlib.Path(state["result"]).read_text())
+        analysis = self.start("纯文本评议", "根据已有材料回答", "--read-only", "--wait")
+        self.assertEqual(analysis["status"], "done")
+
+    def test_codex_approval_warning_is_reported_as_configuration_failure(self):
+        self.fake("codex", """
+            import json, pathlib, sys
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("尚未执行实际操作")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"turn.completed"}))
+            print("WARNING: This thread is configured to ask a human for approval.", file=sys.stderr)
+        """)
+        job = self.start("审批配置异常")
+        state = self.wait_for(job["id"], {"done", "failed"})
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("审批", state["error"])
+        self.assertEqual(state["session_id"], "fixture-thread")
+
+    def test_codex_exit_with_partial_events_is_not_reported_done(self):
+        self.fake("codex", """
+            import json, pathlib, sys
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("部分结果")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"command_execution","exit_code":0}}))
+        """)
+        job = self.start("异常终止")
+        state = self.wait_for(job["id"], {"done", "failed"})
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("结束事件", state["error"])
+        self.assertEqual(state["session_id"], "fixture-thread")
 
     def test_resume_rejects_running_task_and_keeps_read_only_sandbox(self):
         active = self.start("占位", "等待")["id"]
@@ -474,6 +534,8 @@ class DevAgentsTest(unittest.TestCase):
                 subprocess.run([{node!r}, {str(compiler)!r}, label], check=True)
             pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(label)
             print(json.dumps({{"type":"thread.started","thread_id":"fixture-thread"}}))
+            print(json.dumps({{"type":"item.completed","item":{{"type":"command_execution","exit_code":0}}}}))
+            print(json.dumps({{"type":"turn.completed"}}))
         """)
         first = self.start("first", "first")["id"]
         deadline = time.monotonic() + 15
@@ -723,10 +785,12 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(expanded["session_id"], plan["session_id"])
         self.assertEqual(expanded["handoff_status"], "NEEDS_REVIEW")
         self.fake("codex", """
-            import pathlib, sys
+            import json, pathlib, sys
             assert sys.argv[sys.argv.index("-s") + 1] == "read-only"
             assert "独立方案评议人" in sys.stdin.read()
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("AGREE\\n备选审查意见")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"turn.completed"}))
         """)
         review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task),
                                     "--reviewer", "codex", "--wait"))
