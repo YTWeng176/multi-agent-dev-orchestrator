@@ -231,17 +231,21 @@ class DevAgentsTest(unittest.TestCase):
             self.assertTrue(marker.exists())
             plain = subprocess.run(["git", "--version"], env=env, cwd=self.repo, capture_output=True, timeout=5)
             self.assertEqual(plain.returncode, 0)
-            archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
-                                       cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       start_new_session=True)
-            time.sleep(0.3)
-            self.assertIsNone(archive.poll())
-            os.killpg(holder.pid, signal.SIGTERM)
-            holder.wait(timeout=5)
-            output, errors = archive.communicate(timeout=15)
-            self.assertEqual(archive.returncode, 0, errors)
-            self.assertIn("等待资源名额".encode(), errors)
-            self.assertTrue(output)
+            waiting_log = self.root / "git-waiting.log"
+            with waiting_log.open("wb") as errors:
+                archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
+                                           cwd=self.repo, stdout=subprocess.PIPE, stderr=errors,
+                                           start_new_session=True)
+                deadline = time.monotonic() + 10
+                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
+                self.assertIsNone(archive.poll())
+                os.killpg(holder.pid, signal.SIGTERM)
+                holder.wait(timeout=5)
+                output, _ = archive.communicate(timeout=15)
+                self.assertEqual(archive.returncode, 0, waiting_log.read_text())
+                self.assertTrue(output)
         finally:
             for proc in (holder, archive):
                 if proc is not None and proc.poll() is None:
@@ -294,17 +298,20 @@ class DevAgentsTest(unittest.TestCase):
             while not marker.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
             self.assertTrue(marker.exists())
-            with (self.repo / "archive.tar").open("rb") as archive:
+            waiting_log = self.root / "tar-waiting.log"
+            with (self.repo / "archive.tar").open("rb") as archive, waiting_log.open("wb") as errors:
                 extract = subprocess.Popen(["tar", "-xf", "-", "-C", "out"], cwd=self.repo,
-                                           env=env, stdin=archive, stderr=subprocess.PIPE, start_new_session=True)
-                time.sleep(0.3)
+                                           env=env, stdin=archive, stderr=errors, start_new_session=True)
+                deadline = time.monotonic() + 10
+                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
                 self.assertIsNone(extract.poll())
                 self.assertFalse((output / source.name).exists())
                 holder.kill()
                 holder.wait(timeout=5)
-                _, errors = extract.communicate(timeout=15)
-                self.assertEqual(extract.returncode, 0, errors)
-                self.assertIn("等待资源名额".encode(), errors)
+                extract.communicate(timeout=15)
+                self.assertEqual(extract.returncode, 0, waiting_log.read_text())
                 self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
         finally:
             for proc in (holder, extract):
