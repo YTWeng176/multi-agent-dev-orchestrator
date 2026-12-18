@@ -7,11 +7,12 @@ import shlex
 import sys
 from pathlib import Path
 from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path
+import controller_notifications
 
 STATE = STATE_DIR
 COMMANDS = {
     "prepare", "resume", "defer", "pending", "plan-review", "implement",
-    "ask-claude", "list", "status", "result", "wait", "log", "cancel", "doctor", "rules",
+    "ask-claude", "list", "status", "result", "wait", "log", "cancel", "doctor", "rules", "notifications",
 }
 STATUS_TOOLS = {
     "command_status", "check_command_status", "wait_for_command",
@@ -26,6 +27,7 @@ REMINDER = (
     "业务源码、服务器、DB、GitHub、测试和方案分析由负责人操作。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
     "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原 Codex。"
+    "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
     "对历史需求用 list --query 查找。"
 )
 DENY = (
@@ -139,8 +141,20 @@ def main():
         result = reminder(payload)
     elif event == "PreToolUse":
         result = gate(payload)
+    elif event == "Stop":
+        result = {"decision": "stop"}
     else:
         result = {}
+    try:
+        if event == "PreInvocation":
+            controller_notifications.initialize(payload)
+        elif event in {"PostInvocation", "Stop"}:
+            controller_notifications.collect(payload)
+        elif event == "PreToolUse" and result.get("decision") == "allow":
+            controller_notifications.tool_message(payload)
+    except Exception as error:
+        # 通知失败不能影响总管的实际派活及工具约束。
+        print(f"开发总管消息记录异常：{type(error).__name__}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False))
 
 

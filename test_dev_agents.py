@@ -805,6 +805,46 @@ class DevAgentsTest(unittest.TestCase):
         import shlex
         self.assertEqual(shlex.split(safe["overwrite"]["CommandLine"])[-1], "$(id); 文本")
         self.assertEqual(gate("command_status")["decision"], "allow")
+        self.assertEqual(gate("run_command", CommandLine="dev-agents notifications --unread")["decision"], "allow")
+
+    def test_controller_notifications_keep_unread_messages_and_deduplicate_hooks(self):
+        import controller_notifications as notifications
+        from unittest.mock import patch
+
+        path = self.root / "transcript.jsonl"
+        payload = {"conversationId": "fixture-controller", "transcriptPath": str(path)}
+
+        def append(index, content, kind="PLANNER_RESPONSE"):
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": kind, "source": "MODEL", "status": "DONE",
+                    "created_at": f"2026-01-01T00:00:{index:02d}Z", "content": content,
+                }) + "\n")
+
+        append(1, "旧历史")
+        with patch.object(notifications, "STATE_DIR", self.state), patch.object(notifications, "send_desktop") as desktop:
+            notifications.initialize(payload)
+            append(2, "第一条新消息")
+            notifications.collect(payload)
+            notifications.collect(payload)  # Stop 和 PostInvocation 可能读取同一回应。
+            append(3, "内部工具数据", "TOOL")
+            append(4, "第二条新消息")
+            notifications.collect(payload)
+            question = dict(payload, toolCall={"id": "question-1", "name": "ask_user",
+                                                "args": {"Question": "是否批准方案？"}})
+            notifications.tool_message(question)
+            notifications.tool_message(question)
+            delivered = [call.args[0] for call in desktop.call_args_list if call.args[0]]
+            self.assertEqual(delivered, [
+                [("message", "第一条新消息")], [("message", "第二条新消息")],
+                [("question", "是否批准方案？")],
+            ])
+            unread = json.loads(self.cli("notifications", "--unread"))
+            self.assertEqual([row["body"] for row in unread],
+                             ["是否批准方案？", "第二条新消息", "第一条新消息"])
+            self.assertEqual(len(json.loads(self.cli("notifications", "--unread", "--limit", "1",
+                                                     "--mark-read"))), 1)
+            self.assertEqual(len(notifications.inbox(20, unread=True)), 2)
 
     def test_analysis_only_requires_new_authorization_in_same_owner_session(self):
         plan = self.prepare("READY\n模型误把分析当成实施", "--analysis-only")
@@ -871,6 +911,8 @@ class DevAgentsTest(unittest.TestCase):
         merged = json.loads(hooks.read_text())
         self.assertTrue(merged["existing"]["enabled"])
         self.assertIn("PreToolUse", merged["dev-agents-controller"])
+        self.assertIn("PostInvocation", merged["dev-agents-controller"])
+        self.assertIn("Stop", merged["dev-agents-controller"])
         subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
 
 
