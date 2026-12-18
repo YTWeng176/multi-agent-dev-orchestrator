@@ -33,6 +33,7 @@ class DevAgentsTest(unittest.TestCase):
         }))
         (self.config / "settings.json").write_text(json.dumps({
             "workspace": str(self.workspace),
+            "storage_retention": {"automatic": False},
             "claude_hosts": {"review-node": {"host": "review-node", "jump_host": "relay-node",
                                                "shell": "/bin/bash"}},
         }))
@@ -909,6 +910,116 @@ class DevAgentsTest(unittest.TestCase):
             self.assertEqual(len(json.loads(self.cli("notifications", "--unread", "--limit", "1",
                                                      "--mark-read"))), 1)
             self.assertEqual(len(notifications.inbox(20, unread=True)), 2)
+
+    def test_storage_archives_read_only_snapshot_and_restores_session_and_evidence(self):
+        from datetime import datetime, timedelta, timezone
+        plan = self.prepare("ANALYSIS\n只读结论", "--analysis-only")
+        job, worktree = pathlib.Path(plan["run_dir"]), pathlib.Path(plan["worktree"])
+        (self.repo / ".git/info/exclude").write_text(".artifacts/\n")
+        (worktree / ".artifacts").mkdir()
+        (worktree / ".artifacts/evidence.txt").write_text("验收证据")
+        plan["updated_at"] = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        (job / "state.json").write_text(json.dumps(plan))
+        (job / "pending.json").write_text(json.dumps([{"text": "待续接"}]))
+        self.assertNotIn(plan["id"], json.loads(self.cli("storage"))["archive_candidates"])
+        (job / "pending.json").unlink()
+        preview = json.loads(self.cli("storage"))
+        self.assertIn(plan["id"], preview["archive_candidates"])
+        self.assertTrue(worktree.is_dir())
+        report = json.loads(self.cli("storage", "--apply"))
+        self.assertEqual(report["archived"], [plan["id"]])
+        config_path = self.config / "settings.json"
+        config = json.loads(config_path.read_text())
+        config["storage_retention"]["automatic"] = True
+        config_path.write_text(json.dumps(config))
+        self.assertTrue(json.loads(self.cli("storage", "--apply", "--scheduled"))["scheduled_recently"])
+        self.assertFalse(worktree.exists())
+        self.assertTrue((job / "events.log.gz").is_file())
+        self.assertTrue((job / "archived-artifacts/evidence.txt").is_file())
+        self.assertIn("event", self.cli("log", plan["id"]))
+        followup = self.resume(plan["id"], "补充要求：继续原会话", "--wait")
+        self.assertEqual(followup["session_id"], plan["session_id"])
+        self.assertEqual(followup["worktree"], plan["worktree"])
+        self.assertEqual((worktree / ".artifacts/evidence.txt").read_text(), "验收证据")
+
+    def test_storage_requires_merged_delivery_for_writable_worktree(self):
+        from datetime import datetime, timedelta, timezone
+        first = self.start("实施", "原代码", "--wait")
+        job, worktree = pathlib.Path(first["run_dir"]), pathlib.Path(first["worktree"])
+        subprocess.run([GIT, "-C", str(worktree), "add", "worker.txt"], check=True)
+        subprocess.run([GIT, "-C", str(worktree), "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                       check=True, capture_output=True)
+        head = subprocess.check_output([GIT, "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        first["updated_at"] = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        (job / "state.json").write_text(json.dumps(first))
+        self.assertNotIn(first["id"], json.loads(self.cli("storage"))["archive_candidates"])
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        pr = "https://github.com/example/project/pull/1"
+        self.fake("gh", "import json\nprint(json.dumps({'state':'OPEN'}))\n")
+        self.assertNotEqual(self.invoke("close", first["id"], "--pr", pr, "--evidence", "真实验收通过").returncode, 0)
+        self.fake("gh", f"import json\nprint(json.dumps({{'state':'MERGED','mergedAt':'2026-01-01','headRefOid':{head!r},'headRefName':{first['branch']!r},'url':{pr!r}}}))\n")
+        closed = json.loads(self.cli("close", first["id"], "--pr", pr, "--evidence", "真实验收通过"))
+        state = json.loads((job / "state.json").read_text())
+        self.assertEqual(closed["delivery_closed"]["head"], head)
+        state["delivery_closed"]["closed_at"] = first["updated_at"]
+        (job / "state.json").write_text(json.dumps(state))
+        (worktree / "unsaved.txt").write_text("保留")
+        self.assertNotIn(first["id"], json.loads(self.cli("storage", "--apply"))["archived"])
+        self.assertTrue((worktree / "unsaved.txt").is_file())
+        (worktree / "unsaved.txt").unlink()
+        self.assertIn(first["id"], json.loads(self.cli("storage", "--apply"))["archived"])
+        self.assertFalse(worktree.exists())
+        self.git("branch", "-D", first["branch"])  # 已合并分支被后续清理仍能恢复。
+        resumed = self.resume(first["id"], "继续原任务", "--wait")
+        self.assertEqual(resumed["session_id"], first["session_id"])
+        self.assertEqual(resumed["branch"], first["branch"])
+        self.assertNotIn("delivery_closed", resumed)
+
+    def test_notification_retention_preserves_unread_and_prevents_replay(self):
+        import controller_notifications as notifications
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+        old = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat()
+        with patch.object(notifications, "STATE_DIR", self.state):
+            with notifications.database() as connection:
+                connection.execute("INSERT INTO conversations (id) VALUES ('history')")
+                notifications.remember(connection, "history", [
+                    ("read", old, "message", "已读历史"),
+                    ("unread", old, "message", "未读事项"),
+                ])
+                connection.execute("UPDATE messages SET is_read = 1, read_at = ? WHERE fingerprint = 'read'", (old,))
+            self.assertEqual(notifications.expire_messages(30), 1)
+            self.assertEqual(len(notifications.inbox(20)), 2)
+            self.assertEqual(notifications.expire_messages(30, apply=True), 1)
+            with notifications.database() as connection:
+                self.assertEqual(notifications.remember(connection, "history",
+                                                        [("read", old, "message", "已读历史")]), [])
+            self.assertEqual([row["body"] for row in notifications.inbox(20)], ["未读事项"])
+
+    def test_storage_automatically_detects_merge_of_verified_candidate(self):
+        from datetime import datetime, timedelta, timezone
+        first = self.start("待合并", "原代码", "--wait")
+        job, worktree = pathlib.Path(first["run_dir"]), pathlib.Path(first["worktree"])
+        subprocess.run([GIT, "-C", str(worktree), "add", "worker.txt"], check=True)
+        subprocess.run([GIT, "-C", str(worktree), "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                       check=True, capture_output=True)
+        head = subprocess.check_output([GIT, "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        pr = "https://github.com/example/project/pull/2"
+        old = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+        info = {"state": "OPEN", "headRefOid": head, "headRefName": first["branch"], "url": pr}
+        self.fake("gh", f"import json\nprint(json.dumps({info!r}))\n")
+        result = json.loads(self.cli("delivery", first["id"], "--pr", pr, "--evidence", "验收评审通过"))
+        self.assertIsNone(result["delivery_closed"])
+        self.assertNotIn(first["id"], json.loads(self.cli("storage", "--apply"))["archived"])
+        state = json.loads((job / "state.json").read_text())
+        state["delivery_verified"]["verified_at"] = old
+        (job / "state.json").write_text(json.dumps(state))
+        info.update(state="MERGED", mergedAt=old)
+        self.fake("gh", f"import json\nprint(json.dumps({info!r}))\n")
+        report = json.loads(self.cli("storage", "--apply"))
+        self.assertIn(first["id"], report["newly_closed"])
+        self.assertIn(first["id"], report["archived"])
 
     def test_analysis_only_requires_new_authorization_in_same_owner_session(self):
         plan = self.prepare("READY\n模型误把分析当成实施", "--analysis-only")

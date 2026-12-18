@@ -6,6 +6,13 @@
   "desktop_notifications": true,
   "notification_preview": true,
   "notification_sound": "Glass",
+  "storage_retention": {
+    "automatic": true,
+    "snapshot_hours": 24,
+    "closed_hours": 24,
+    "log_days": 7,
+    "notification_days": 30
+  },
   "resource_limits": {
     "enabled": true,
     "max_heavy_jobs": 2,
