@@ -6,7 +6,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -31,6 +31,18 @@ def database():
             is_read INTEGER NOT NULL DEFAULT 0
         );
     """)
+    for table, column, definition in (
+        ("conversations", "expired_before", "REAL NOT NULL DEFAULT 0"),
+        ("messages", "read_at", "TEXT"),
+    ):
+        if column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+            try:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            except sqlite3.OperationalError:
+                if column not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                    raise
+    connection.execute("UPDATE messages SET read_at = ? WHERE is_read = 1 AND read_at IS NULL", (timestamp(),))
+    connection.commit()
     try:
         with connection:
             yield connection
@@ -40,6 +52,13 @@ def database():
 
 def timestamp():
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def as_epoch(value):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError):
+        return 0
 
 
 def fingerprint(*parts):
@@ -74,7 +93,11 @@ def transcript_messages(payload):
 
 def remember(connection, conversation, messages, *, historical=False):
     added = []
+    row = connection.execute("SELECT expired_before FROM conversations WHERE id = ?", (conversation,)).fetchone()
+    expired_before = row[0] if row else 0
     for key, created, kind, body in messages:
+        if expired_before and as_epoch(created) <= expired_before:
+            continue
         cursor = connection.execute(
             "INSERT OR IGNORE INTO messages (fingerprint, conversation, created_at, kind, body) VALUES (?, ?, ?, ?, ?)",
             (key, conversation, created, kind, None if historical else body),
@@ -90,7 +113,7 @@ def initialize(payload):
     if not conversation or not path or not Path(path).is_file():
         return
     with database() as connection:
-        new = connection.execute("INSERT OR IGNORE INTO conversations VALUES (?)", (conversation,))
+        new = connection.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (conversation,))
         if new.rowcount:
             remember(connection, conversation, transcript_messages(payload), historical=True)
 
@@ -103,7 +126,7 @@ def collect(payload):
     if not messages:
         return
     with database() as connection:
-        new = connection.execute("INSERT OR IGNORE INTO conversations VALUES (?)", (conversation,))
+        new = connection.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (conversation,))
         if new.rowcount:
             # 安装到已经开始的会话也只通知本次最新消息。
             remember(connection, conversation, messages[:-1], historical=True)
@@ -167,9 +190,36 @@ def inbox(limit, unread=False, mark_read=False):
             f"SELECT fingerprint, conversation, created_at, kind, body, is_read FROM messages "
             f"WHERE body IS NOT NULL {condition} ORDER BY rowid DESC LIMIT ?", (limit,))]
         if mark_read:
-            connection.executemany("UPDATE messages SET is_read = 1 WHERE fingerprint = ?",
-                                   [(row["fingerprint"],) for row in rows])
+            connection.executemany("UPDATE messages SET is_read = 1, read_at = COALESCE(read_at, ?) WHERE fingerprint = ?",
+                                   [(timestamp(), row["fingerprint"]) for row in rows])
         for row in rows:
             row["is_read"] = bool(row["is_read"] or mark_read)
             row.pop("fingerprint")
         return rows
+
+
+def expire_messages(days, apply=False):
+    if not (STATE_DIR / "notifications.sqlite3").is_file():
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    with database() as connection:
+        rows = connection.execute("""
+            SELECT fingerprint, conversation, created_at FROM messages
+            WHERE (body IS NULL AND julianday(created_at) < julianday(?))
+               OR (is_read = 1 AND julianday(read_at) < julianday(?))
+        """, (cutoff, cutoff)).fetchall()
+        if not apply:
+            return len(rows)
+        for row in rows:
+            connection.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (row["conversation"],))
+            connection.execute("UPDATE conversations SET expired_before = MAX(expired_before, ?) WHERE id = ?",
+                               (as_epoch(row["created_at"]), row["conversation"]))
+            connection.execute("DELETE FROM messages WHERE fingerprint = ?", (row["fingerprint"],))
+    # SQLite 的空闲页可以复用，空闲时主动收缩文件。
+    if rows:
+        try:
+            with sqlite3.connect(STATE_DIR / "notifications.sqlite3", timeout=2) as connection:
+                connection.execute("VACUUM")
+        except sqlite3.OperationalError:
+            pass
+    return len(rows)

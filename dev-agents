@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from dev_agents_config import (
     ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_HOSTS, CODEX_IMPLEMENTATION_SANDBOX, CONTROLLER_MODEL, DISPATCHER,
@@ -25,6 +25,7 @@ from resource_gate import (
     OWNER, capacity as resource_capacity, environment as resource_environment, execute as run_heavy,
     limits as resource_limits, snapshot as resource_snapshot,
 )
+import storage_lifecycle as storage
 
 SCRIPT = Path(__file__).resolve()
 BIN = DISPATCHER
@@ -425,6 +426,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         if adopt_branch and (state["backend"] != "codex" or state["read_only"] or not state.get("worktree")):
             raise ValueError("仅可登记原 Codex 实施工作区当前分支")
         if state.get("worktree"):
+            storage.restore_worktree(job, state, git, check_worktree, write_state)
             check_resume_worktree(state, adopt_branch)
         linked_worktree = None
         if state.get("purpose") == "requirement":
@@ -433,6 +435,11 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                 implementation = read_state(linked_job)
                 if implementation.get("prepared_from") == state["id"]:
                     linked_worktree = Path(implementation["worktree"])
+                    if not linked_worktree.is_dir() and implementation.get("worktree_archive"):
+                        with (linked_job / "lease").open("a") as linked_lease:
+                            fcntl.flock(linked_lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            implementation = read_state(linked_job)
+                            storage.restore_worktree(linked_job, implementation, git, check_worktree, write_state)
                     if linked_worktree.is_dir():
                         check_resume_worktree(implementation)
                     else:
@@ -450,6 +457,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         (folder / "task.md").write_text(text, encoding="utf-8")
         state.pop("exit_code", None)
         state.pop("error", None)
+        state.pop("delivery_closed", None)
         previous_handoff = state.pop("handoff_status", None)
         state.update(round=number, result=str(folder / "result.md"), log=str(folder / "events.log"))
         if adopt_branch:
@@ -817,6 +825,7 @@ def launch():
     hook = config.get("dev-agents-controller", {})
     if not hook.get("enabled", True) or not hook.get("PreInvocation") or not hook.get("PreToolUse"):
         raise ValueError("Dev-Hub 总管 Hook 未完整启用")
+    storage.scheduled_maintenance()
     return subprocess.call([binary_path, "--model", CONTROLLER_MODEL,
                             "--prompt-interactive", controller_rules()],
                            cwd=workspace,
@@ -841,6 +850,180 @@ def add_task_input(parser, *, pending=False):
     group.add_argument("--text", help="直接传入用户原话或交接材料")
     if pending:
         group.add_argument("--pending", action="store_true", help="续接已登记的补充")
+
+
+def task_group(state):
+    return state.get("prepared_from") or state.get("review_of") or state["id"]
+
+
+def storage_records():
+    records = []
+    for path in (ROOT / "jobs").glob("*/state.json"):
+        try:
+            job = path.parent
+            state = read_state(job)
+            if job == ROOT / "jobs" / state["id"] and job.resolve() == job and not path.is_symlink():
+                records.append((job, state))
+        except (OSError, ValueError, KeyError):
+            continue
+    return records
+
+
+def record_delivery(args):
+    owner_job = job_directory(args.id)
+    owner = read_state(owner_job)
+    if owner.get("prepared_from"):
+        raise ValueError("关联实施任务请使用原需求 ID 登记交付闭环")
+    job = ROOT / "jobs" / implementation_id(args.id) if owner.get("purpose") == "requirement" else owner_job
+    if not (job / "state.json").is_file():
+        raise ValueError("原需求没有实施任务")
+    with ExitStack() as stack:
+        for directory in dict.fromkeys((owner_job, job)):
+            stack.enter_context(pending_lock(directory))
+            lease = stack.enter_context((directory / "lease").open("a"))
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if read_state(directory)["status"] != "done" or pending_notes(directory):
+                raise ValueError("任务仍有待执行或待处理内容")
+        state = read_state(job)
+        if state["backend"] != "codex" or state["read_only"] or not storage.managed_worktree(ROOT, state):
+            raise ValueError("只能登记原 Codex 实施工作区的交付闭环")
+        if owner_job != job and (state.get("prepared_from") != args.id
+                                or state.get("prepared_round") != read_state(owner_job).get("round", 1)):
+            raise ValueError("实施任务与原需求当前轮次不一致")
+        if not args.evidence.strip():
+            raise ValueError("请写明本次实际验收通过的证据")
+        repo, worktree = Path(state["repo"]), Path(state["worktree"])
+        check_worktree(repo, worktree)
+        remote = git(repo, "remote", "get-url", "origin")
+        match = re.fullmatch(r"(?:git@github\.com:|ssh://git@github\.com/|https?://github\.com/)"
+                             r"([^/]+/[^/]+?)(?:\.git)?", remote, re.I)
+        pr = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)/?", args.pr, re.I)
+        if not match or not pr or match.group(1).lower() != pr.group(1).lower():
+            raise ValueError("PR 必须属于该任务 GitHub 仓库")
+        info = json.loads(subprocess.check_output([
+            binary("gh"), "pr", "view", args.pr, "--json", "state,mergedAt,headRefOid,headRefName,url",
+        ], text=True, timeout=30))
+        head = git(worktree, "rev-parse", "HEAD")
+        branch = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
+        if (info.get("state") != "MERGED" or not info.get("mergedAt") or info.get("headRefOid") != head
+                or info.get("headRefName") != branch):
+            raise ValueError("PR 未合并，或当前工作区提交及分支与已合并 PR 不一致")
+        state["branch"] = branch
+        state["delivery_closed"] = {"pr": info["url"], "head": head, "round": state.get("round", 1),
+                                    "evidence": args.evidence, "closed_at": timestamp()}
+        write_state(job / "state.json", state)
+        return {"id": state["id"], "delivery_closed": state["delivery_closed"]}
+
+
+def maintenance(args):
+    from collections import Counter
+    from controller_notifications import expire_messages
+    config = storage.policy()
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    marker = ROOT / "storage-maintenance.json"
+    with (ROOT / "storage-maintenance.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return {"busy": True}
+        if args.scheduled:
+            if not config["automatic"]:
+                return {"disabled": True}
+            if marker.is_file() and time.time() - marker.stat().st_mtime < 86400:
+                return {"scheduled_recently": True}
+            write_state(marker, {"started_at": timestamp()})
+        report = {"apply": args.apply, "policy": config, "archive_candidates": [], "archived": [],
+                  "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
+        reasons = Counter()
+        records = storage_records()
+        groups = {}
+        for job, state in records:
+            groups.setdefault(task_group(state), []).append(job)
+        before = shutil.disk_usage(ROOT).free
+        for job, initial in records:
+            try:
+                with ExitStack() as stack:
+                    if args.apply:
+                        pending = stack.enter_context((job / "pending.lock").open("a"))
+                        fcntl.flock(pending, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        lease = stack.enter_context((job / "lease").open("a"))
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    state = read_state(job)
+                    if state["status"] in ACTIVE or pending_notes(job):
+                        reasons["运行中或有待补充"] += 1
+                        continue
+                    if any(read_state(other)["status"] in ACTIVE or pending_notes(other)
+                           for other in groups[task_group(state)]):
+                        reasons["关联需求正在处理"] += 1
+                        continue
+                    idle = storage.age_hours(state.get("updated_at") or state.get("created_at"))
+                    if idle >= config["log_days"] * 24:
+                        if args.apply:
+                            count, saved = storage.compress_logs(job, state)
+                            if count:
+                                write_state(job / "state.json", state)
+                            report["compressed_logs"] += count
+                            report["log_bytes_saved"] += saved
+                        else:
+                            report["compressed_logs"] += sum(
+                                path.is_file() and path.stat().st_size > 0
+                                for folder in [job, *job.glob("round-*")]
+                                for path in (folder / "events.log", folder / "stderr.log"))
+                    if not storage.managed_worktree(ROOT, state):
+                        continue
+                    if state["status"] != "done" or not state.get("session_id"):
+                        reasons["工作区任务未完成或缺少续接会话"] += 1
+                        continue
+                    if state["read_only"]:
+                        if idle < config["snapshot_hours"]:
+                            reasons["只读快照仍在保留期"] += 1
+                            continue
+                    else:
+                        closed = state.get("delivery_closed") or {}
+                        if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
+                            reasons["实施任务尚未登记已合并和验收闭环或仍在保留期"] += 1
+                            continue
+                        restored = (state.get("worktree_archive") or {}).get("restored_at")
+                        if restored and storage.age_hours(restored) < config["closed_hours"]:
+                            reasons["刚恢复的实施工作区仍在保留期"] += 1
+                            continue
+                    try:
+                        details = storage.archive_details(ROOT, state, git, check_worktree)
+                    except (ValueError, OSError, subprocess.SubprocessError) as error:
+                        reasons[str(error).split("：", 1)[0]] += 1
+                        continue
+                    report["archive_candidates"].append(state["id"])
+                    if args.apply:
+                        storage.archive_worktree(job, state, details, git, write_state)
+                        report["archived"].append(state["id"])
+            except BlockingIOError:
+                reasons["任务被其他进程占用"] += 1
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                report["errors"].append({"id": initial["id"], "error": str(error)[:300]})
+        registered = {Path(state["worktree"]) for _, state in records if state.get("worktree")}
+        directories = {path for path in (ROOT / "worktrees").glob("*") if path.is_dir()}
+        report["unregistered_worktrees"] = sorted(str(path) for path in directories - registered)
+        report["worktrees"] = len(directories)
+        report["expired_notifications"] = expire_messages(config["notification_days"], args.apply)
+        report["skipped"] = dict(reasons)
+        report["disk_free_bytes"] = shutil.disk_usage(ROOT).free
+        report["disk_free_delta_bytes"] = report["disk_free_bytes"] - before
+        if args.sizes:
+            report["allocated_kib"] = {}
+            paths = {name: ROOT / name for name in ("jobs", "worktrees", "notifications.sqlite3")}
+            paths.update({"codex_sessions": HOME_DIR / ".codex/sessions",
+                          "agy_conversations": HOME_DIR / ".gemini/antigravity-cli/conversations",
+                          "agy_brain": HOME_DIR / ".gemini/antigravity-cli/brain"})
+            for name, path in paths.items():
+                if path.exists():
+                    try:
+                        output = subprocess.check_output(["du", "-sk", str(path)], text=True, timeout=180)
+                        report["allocated_kib"][name] = int(output.split()[0])
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        report["allocated_kib"][name] = None
+        if args.apply:
+            write_state(marker, dict(report, completed_at=timestamp()))
+        return report
 
 
 def main():
@@ -908,6 +1091,14 @@ def main():
     notifications.add_argument("--limit", type=positive_integer, default=20)
     notifications.add_argument("--unread", action="store_true", help="只显示未标记已读的消息")
     notifications.add_argument("--mark-read", action="store_true", help="将本次显示的消息标记为已读")
+    lifecycle = sub.add_parser("storage", help="预览或执行安全的本机存储回收")
+    lifecycle.add_argument("--apply", action="store_true", help="执行符合保留条件的回收和日志压缩")
+    lifecycle.add_argument("--sizes", action="store_true", help="额外计算实际磁盘占用")
+    lifecycle.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
+    close = sub.add_parser("close", help="确认已完成真实验收且 PR 已合并的实施任务")
+    close.add_argument("id", help="原需求 ID 或独立 Codex 任务 ID")
+    close.add_argument("--pr", required=True, help="已合并 PR 的 GitHub URL")
+    close.add_argument("--evidence", required=True, help="当前候选的实际验收证据")
     internal = sub.add_parser("_worker")
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
@@ -946,15 +1137,20 @@ def main():
     elif args.command == "notifications":
         from controller_notifications import inbox
         show(inbox(args.limit, args.unread, args.mark_read))
+    elif args.command == "storage":
+        show(maintenance(args))
+    elif args.command == "close":
+        show(record_delivery(args))
     elif args.command == "log":
         from collections import deque
         job = job_directory(args.id)
         folder = round_directory(job, read_state(job))
         for name in ("stderr.log", "events.log", "worker.log"):
             path = (job if name == "worker.log" else folder) / name
-            if path.is_file():
+            stream = storage.open_log(path)
+            if stream is not None:
                 print(f"\n{name}")
-                with path.open(encoding="utf-8", errors="replace") as stream:
+                with stream:
                     for line in deque(stream, maxlen=min(args.lines, 100)):
                         print(line.rstrip()[:2000])
     elif args.command == "run-heavy":

@@ -60,12 +60,21 @@ python3 install.py
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
 | `dev-agents rules` / `dev-agents doctor` | 读取当前规则、检查 CLI 和状态目录。 |
 | `dev-agents notifications --unread` | 查看漏看的总管消息；可用 `--limit` 控制条数、`--mark-read` 标记本次显示的消息已读。 |
+| `dev-agents storage` / `dev-agents storage --sizes` | 预览可回收任务、保留原因和孤立目录，按需计算磁盘占用。 |
+| `dev-agents storage --apply` | 执行符合条件的工作区回收、日志压缩及已读通知清理。 |
+| `dev-agents close <需求ID> --pr <已合并PR链接> --evidence <验收记录>` | 核对实际已合并提交，登记完整交付闭环。 |
 
 任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
 
 总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
+
+### 存储生命周期
+
+默认每天启动一次保守的后台维护。只读快照闲置 24 小时、且原任务及关联任务无待处理内容时可回收；实施工作区必须通过 `close` 核实已合并 PR 与实际候选提交一致，并登记验收通过的证据，保留 24 小时后再回收。回收使用 Git 的普通 worktree remove，保留分支、归档引用、任务记录和会话 ID；续接时按原路径恢复。独立的忽略验收目录 `.artifacts` 会保存在任务目录，续接时移回。含未提交修改、未跟踪文件、其他忽略文件、嵌套 Git 工作区或无任务记录的目录均保留供核查。
+
+闲置 7 天的任务日志使用 gzip 压缩，`log` 可以继续读取。已读通知在标记已读 30 天后清理，未读消息保留；历史消息的去重水位会随清理更新。以上期限及自动维护开关可在 settings.json 的 `storage_retention` 配置。原生 agy 和 Codex 会话文件独立保留，用于续接原 Agent 会话。
 
 将 [settings.example.json](settings.example.json) 复制到 `~/.local/share/dev-agents/settings.json`，按需要调整工作台位置、模型、并发和分支前缀。默认分支为 `dev-agents/agent-<ID>`，需求的开发基线可以明确传入 `--base`。
 
