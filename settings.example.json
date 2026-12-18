@@ -3,6 +3,9 @@
   "controller_model": "gemini-4-neon-medium",
   "analysis_model": "gemini-4-neon-high",
   "parallel_jobs": 20,
+  "desktop_notifications": true,
+  "notification_preview": true,
+  "notification_sound": "Glass",
   "resource_limits": {
     "enabled": true,
     "max_heavy_jobs": 2,

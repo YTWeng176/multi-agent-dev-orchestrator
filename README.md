@@ -36,7 +36,7 @@ python3 install.py
 ~/.local/bin/dev-agents
 ```
 
-安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 后重新打开总管即可。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
+安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
@@ -59,10 +59,13 @@ python3 install.py
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
 | `dev-agents rules` / `dev-agents doctor` | 读取当前规则、检查 CLI 和状态目录。 |
+| `dev-agents notifications --unread` | 查看漏看的总管消息；可用 `--limit` 控制条数、`--mark-read` 标记本次显示的消息已读。 |
 
 任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
+
+总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
 
 将 [settings.example.json](settings.example.json) 复制到 `~/.local/share/dev-agents/settings.json`，按需要调整工作台位置、模型、并发和分支前缀。默认分支为 `dev-agents/agent-<ID>`，需求的开发基线可以明确传入 `--base`。
 

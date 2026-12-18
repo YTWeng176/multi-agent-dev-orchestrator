@@ -881,6 +881,10 @@ def main():
     heavy.add_argument("argv", nargs=argparse.REMAINDER, help="-- 后填写命令及参数")
     sub.add_parser("doctor", help="检查本机 CLI 与保存位置")
     sub.add_parser("rules", help="读取当前总管角色和验收规则")
+    notifications = sub.add_parser("notifications", help="查看总管的本机消息记录")
+    notifications.add_argument("--limit", type=positive_integer, default=20)
+    notifications.add_argument("--unread", action="store_true", help="只显示未标记已读的消息")
+    notifications.add_argument("--mark-read", action="store_true", help="将本次显示的消息标记为已读")
     internal = sub.add_parser("_worker")
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
@@ -916,6 +920,9 @@ def main():
         append_pending(args)
     elif args.command == "pending":
         show(pending_notes(job_directory(args.id)))
+    elif args.command == "notifications":
+        from controller_notifications import inbox
+        show(inbox(args.limit, args.unread, args.mark_read))
     elif args.command == "log":
         from collections import deque
         job = job_directory(args.id)
