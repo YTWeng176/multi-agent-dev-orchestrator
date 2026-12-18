@@ -41,6 +41,8 @@ class DevAgentsTest(unittest.TestCase):
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "test@example.invalid")
         self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Base")
+        for name in ("agy", "claude", "ssh"):
+            self.fake(name, f"raise AssertionError('意外调用 {name}')\n")
         self.fake("codex", """
             import json, pathlib, sys, time
             message = sys.stdin.read().partition("\\n\\n## 端到端验收")[0]
