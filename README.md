@@ -36,7 +36,7 @@ python3 install.py
 ~/.local/bin/dev-agents
 ```
 
-安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 后重新打开总管即可。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
+安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
@@ -59,12 +59,29 @@ python3 install.py
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
 | `dev-agents rules` / `dev-agents doctor` | 读取当前规则、检查 CLI 和状态目录。 |
+| `dev-agents notifications --unread` | 查看漏看的总管消息；可用 `--limit` 控制条数、`--mark-read` 标记本次显示的消息已读。 |
 
 任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
 
+总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
+
 将 [settings.example.json](settings.example.json) 复制到 `~/.local/share/dev-agents/settings.json`，按需要调整工作台位置、模型、并发和分支前缀。默认分支为 `dev-agents/agent-<ID>`，需求的开发基线可以明确传入 `--base`。
+
+### 本机资源调度
+
+Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。Git archive、tar、zip 的 PATH 入口也纳入调度。轻量命令照常执行，无需修改业务仓库脚本。启用调度时，仅 dev-agents 派发的 Codex 采用非登录工具 shell，继承任务启动环境，避免 macOS 登录配置重排 PATH 后绕过 shim；关闭调度时恢复原有 Codex 参数。
+
+默认重型任务上限为 2。系统压力正常且估算可用内存不少于 7 GiB、磁盘不少于 15 GiB 时允许 2 个任务，否则最多 1 个。内存低于 3 GiB、磁盘低于 8 GiB 或系统报告严重内存压力时，暂缓启动新重型任务。正在运行的命令继续执行，资源不足时等待并定期在 stderr 打印原因，释放名额后自动继续。同一个重型命令启动的子进程复用该名额，避免 npm 脚本内部再次排队。读取实际管道标准输入的流式归档消费者直接执行，让占有名额的生产者可继续写入；从普通文件重定向的归档仍进入资源队列。若管道生产端不受调度，使用 `run-heavy -- sh -c ...` 将整条管道接入。自动识别的 Node CLI 保留原进程 PID，名额随该进程退出释放。`dev-agents doctor` 可查看配置、资源快照和当前允许的并发数。
+
+锁保存在当前 `DEV_AGENTS_STATE_DIR` 的 `resources` 目录中，由系统进程锁自动释放。同一安装下的多个工作区和 Agent 共用名额。自定义重型 Python、编译器或打包命令可显式接入：
+
+```bash
+dev-agents run-heavy -- python3 package.py
+```
+
+资源调度负责已识别的本地命令及显式接入的命令。直接使用绝对路径绕开 PATH 的原生工具、非 Node 工具链及已在运行的旧 Agent 需要在下一次任务启动/续接时使用上述入口。持续运行的开发服务器和 watch 命令不主动排入有限任务队列。准入以启动前资源快照和重型命令为单位，命令内部的并行和峰值仍由工具自身管理。取消任务使用 `dev-agents cancel` 的进程组终止；只向某个外层 npm PID 发送信号时，包管理器原有的后代进程生命周期由调用方负责。编译器的增量缓存由业务项目管理，调度器不改变编译参数。配置可通过 `resource_limits` 覆盖，参见示例；设置 `enabled: false` 可关闭此功能。
 
 如已配置远程 SSH 主机，可在 settings.json 增加：
 

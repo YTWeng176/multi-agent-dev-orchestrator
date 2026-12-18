@@ -1,11 +1,15 @@
 import json
 import os
 import pathlib
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+from resource_gate import capacity, environment, limits
 
 SCRIPT = pathlib.Path(__file__).with_name("dev-agents")
 GIT = "/usr/bin/git"
@@ -174,6 +178,7 @@ class DevAgentsTest(unittest.TestCase):
         first = self.wait_for(read_only, {"done"})
         argv = json.loads(pathlib.Path(first["log"]).read_text().splitlines()[0])["argv"]
         self.assertEqual(argv[argv.index("-s") + 1], "read-only")
+        self.assertIn("allow_login_shell=false", argv)
         self.resume(read_only, "只读续接")
         final = self.wait_for(read_only, {"done"})
         self.assertTrue(final["read_only"])
@@ -189,6 +194,306 @@ class DevAgentsTest(unittest.TestCase):
         self.wait_for(running[0], {"cancelled"})
         self.wait_for(next_job, {"done"})
         self.assertEqual(json.loads(self.cli("status", running[1]))["status"], "running")
+
+    def test_heavy_capacity_reacts_to_memory_and_disk_pressure(self):
+        config = limits({})
+        resources = {"memory_gib": 8, "disk_gib": 25, "normal_pressure": True, "critical_pressure": False}
+        self.assertEqual(capacity(config, resources), 2)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": 5}), 1)
+        self.assertEqual(capacity(config, {**resources, "normal_pressure": False}), 1)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": None}), 1)
+        self.assertEqual(capacity(config, {**resources, "disk_gib": 10}), 1)
+        self.assertEqual(capacity(config, {**resources, "disk_gib": 4}), 0)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": 1}), 0)
+        self.assertEqual(capacity(config, {**resources, "critical_pressure": True}), 0)
+
+    def test_heavy_command_preserves_exit_status_and_nested_execution(self):
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        command = [sys.executable, str(SCRIPT), "run-heavy", "--", "/bin/sh", "-c", "exit 7"]
+        first = self.invoke("run-heavy", "--", *command)
+        self.assertEqual(first.returncode, 7, first.stderr)
+        self.assertEqual(self.invoke("run-heavy", "--", "/usr/bin/true").returncode, 0)
+
+    def test_git_archive_waits_and_cancellation_releases_resource(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        marker = self.root / "admitted"
+        holder = subprocess.Popen([sys.executable, str(SCRIPT.with_name("resource_gate.py")),
+                                   sys.executable, "-c", f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(60)"],
+                                  env=env, cwd=self.repo, start_new_session=True)
+        archive = None
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not marker.exists():
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            plain = subprocess.run(["git", "--version"], env=env, cwd=self.repo, capture_output=True, timeout=5)
+            self.assertEqual(plain.returncode, 0)
+            waiting_log = self.root / "git-waiting.log"
+            with waiting_log.open("wb") as errors:
+                archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
+                                           cwd=self.repo, stdout=subprocess.PIPE, stderr=errors,
+                                           start_new_session=True)
+                deadline = time.monotonic() + 10
+                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
+                self.assertIsNone(archive.poll())
+                os.killpg(holder.pid, signal.SIGTERM)
+                holder.wait(timeout=5)
+                output, _ = archive.communicate(timeout=15)
+                self.assertEqual(archive.returncode, 0, waiting_log.read_text())
+                self.assertTrue(output)
+        finally:
+            for proc in (holder, archive):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+    def test_streaming_archive_pipeline_completes_with_one_slot(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        # A payload larger than a pipe buffer prevents a false pass from a tiny archive.
+        source = self.repo / "large.bin"
+        source.write_bytes(os.urandom(1024 * 1024))
+        self.git("add", "large.bin")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "Archive input")
+        for pipeline in ("tar -cf - large.bin | tar -xf - -C out",
+                         "git archive HEAD | tar --extract --file=- -C out",
+                         "tar -cf - large.bin | tar -xf /dev/stdin -C out",
+                         "tar -cf - large.bin | tar -xf /dev/fd/0 -C out"):
+            with self.subTest(pipeline=pipeline):
+                output = self.repo / "out"
+                output.mkdir(exist_ok=True)
+                proc = subprocess.Popen(["/bin/sh", "-c", pipeline], cwd=self.repo, env=env,
+                                        stderr=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                try:
+                    _, errors = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 0, errors)
+                    self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.communicate(timeout=5)
+                (output / source.name).unlink()
+
+    def test_archive_from_redirected_regular_file_still_waits(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        source = self.repo / "input.txt"
+        source.write_text("regular archive input")
+        output = self.repo / "out"
+        output.mkdir()
+        subprocess.run(["/usr/bin/tar", "-cf", "archive.tar", source.name], cwd=self.repo, check=True)
+        marker = self.root / "occupied"
+        runner = str(SCRIPT.with_name("resource_gate.py"))
+        holder = subprocess.Popen([sys.executable, runner, sys.executable, "-c",
+                                   f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(30)"],
+                                  cwd=self.repo, env=env, start_new_session=True)
+        extract = None
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            waiting_log = self.root / "tar-waiting.log"
+            with (self.repo / "archive.tar").open("rb") as archive, waiting_log.open("wb") as errors:
+                extract = subprocess.Popen(["tar", "-xf", "-", "-C", "out"], cwd=self.repo,
+                                           env=env, stdin=archive, stderr=errors, start_new_session=True)
+                deadline = time.monotonic() + 10
+                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
+                self.assertIsNone(extract.poll())
+                self.assertFalse((output / source.name).exists())
+                holder.kill()
+                holder.wait(timeout=5)
+                extract.communicate(timeout=15)
+                self.assertEqual(extract.returncode, 0, waiting_log.read_text())
+                self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
+        finally:
+            for proc in (holder, extract):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+    def test_disabling_resource_guard_keeps_codex_login_shell_configuration(self):
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"enabled": False}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        state = self.start("资源调度关闭", "测试", "--wait")
+        argv = json.loads(pathlib.Path(state["log"]).read_text().splitlines()[0])["argv"]
+        self.assertNotIn("allow_login_shell=false", argv)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证原 PID 的取消")
+    def test_node_pid_cancellation_during_admission_and_execution(self):
+        node = shutil.which("node")
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        compiler = self.root / "typescript/bin/tsc"
+        compiler.parent.mkdir(parents=True)
+        started = self.root / "started"
+        late = self.root / "late"
+        compiler.write_text(f"""
+            const fs = require('node:fs');
+            fs.writeFileSync({json.dumps(str(started))}, String(process.pid));
+            setTimeout(() => fs.writeFileSync({json.dumps(str(late))}, 'unexpected'), 2500);
+        """)
+        runner = str(SCRIPT.with_name("resource_gate.py"))
+        occupied = self.root / "occupied"
+        holder = subprocess.Popen([sys.executable, runner, sys.executable, "-c",
+                                   f"import pathlib,time; pathlib.Path({str(occupied)!r}).touch(); time.sleep(30)"],
+                                  cwd=self.repo, env=env, start_new_session=True)
+        processes = [holder]
+        try:
+            deadline = time.monotonic() + 10
+            while not occupied.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(occupied.exists())
+            waiting_log = self.root / "waiting.log"
+            with waiting_log.open("w") as errors:
+                waiting = subprocess.Popen([node, str(compiler)], cwd=self.repo, env=env,
+                                           stderr=errors, start_new_session=True)
+                processes.append(waiting)
+                deadline = time.monotonic() + 10
+                while "等待资源名额" not in waiting_log.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额", waiting_log.read_text())
+                waiting.kill()  # The tool may kill only the original Node PID.
+                waiting.wait(timeout=5)
+                holder.kill()
+                holder.wait(timeout=5)
+                time.sleep(1.2)
+                self.assertFalse(started.exists(), "等待中的已取消命令迟到执行")
+                running = subprocess.Popen([node, str(compiler)], cwd=self.repo, env=env,
+                                           start_new_session=True)
+                processes.append(running)
+                deadline = time.monotonic() + 10
+                while (not started.exists() or not started.stat().st_size) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(started.read_text(), str(running.pid))
+                running.kill()
+                running.wait(timeout=5)
+                # A new process can take the same slot immediately after cancellation.
+                next_run = subprocess.run([sys.executable, runner, "/usr/bin/true"], cwd=self.repo,
+                                          env=env, timeout=5)
+                self.assertEqual(next_run.returncode, 0)
+                time.sleep(2.6)
+                self.assertFalse(late.exists(), "执行中的已取消命令仍有迟到副作用")
+        finally:
+            for proc in processes:
+                # Also clean any descendant left by a failing implementation.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if proc.poll() is None:
+                    proc.wait(timeout=5)
+
+    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "需要真实 npm/Node")
+    def test_package_manager_prefix_and_filter_are_not_mistaken_for_script(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        web = self.repo / "web"
+        web.mkdir()
+        script = 'node -p "Boolean(process.env.DEV_AGENTS_HEAVY_OWNER)"'
+        (web / "package.json").write_text(json.dumps({"name": "frontend", "scripts": {"build": script, "test:watch": script}}))
+        node = shutil.which("node")
+        npm = shutil.which("npm")
+        base = dict(self.env, PATH=str(pathlib.Path(node).parent) + os.pathsep + self.env["PATH"])
+        env = environment(self.state, settings, base)
+        for args in ([npm, "--prefix", "web", "run", "build"], [npm, "--prefix=web", "run", "build"],
+                     [npm, "--prefix", "web", "run", "--silent", "build"]):
+            result = subprocess.run(args, cwd=self.repo, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+        watch = subprocess.run([npm, "--prefix", "web", "run", "test:watch"], cwd=self.repo,
+                               env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(watch.returncode, 0, watch.stderr)
+        self.assertEqual(watch.stdout.strip().splitlines()[-1], "false")
+        pnpm = shutil.which("pnpm")
+        if pnpm:
+            (self.repo / "pnpm-workspace.yaml").write_text("packages:\n  - web\n")
+            result = subprocess.run([pnpm, "--filter", "frontend", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+        else:
+            # The actual Node preload still exercises parsing of pnpm's option shape.
+            entry = self.root / "pnpm.cjs"
+            entry.write_text('console.log(Boolean(process.env.DEV_AGENTS_HEAVY_OWNER));')
+            result = subprocess.run([node, str(entry), "--filter", "frontend", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "true")
+        yarn = shutil.which("yarn")
+        if yarn:
+            result = subprocess.run([yarn, "--cwd", str(web), "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            # Yarn v1 prints its elapsed-time footer after the script output.
+            self.assertIn("true", result.stdout.strip().splitlines(), result.stdout)
+        else:
+            entry = self.root / "yarn.js"
+            entry.write_text('console.log(Boolean(process.env.DEV_AGENTS_HEAVY_OWNER));')
+            result = subprocess.run([node, str(entry), "--cwd", "web", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "true")
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证本地 CLI 入口")
+    def test_heavy_node_commands_queue_without_blocking_light_agents(self):
+        node = shutil.which("node")
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        compiler = self.root / "typescript/bin/tsc"
+        compiler.parent.mkdir(parents=True)
+        log = self.root / "resource-events.txt"
+        release = self.root / "release"
+        compiler.write_text(f"""
+            const fs = require('node:fs');
+            const label = process.argv[2];
+            if (!process.env.DEV_AGENTS_HEAVY_OWNER) process.exit(8);
+            fs.appendFileSync({json.dumps(str(log))}, `start ${{label}}\\n`);
+            const timer = setInterval(() => {{
+              if (label !== 'first' || fs.existsSync({json.dumps(str(release))})) {{
+                fs.appendFileSync({json.dumps(str(log))}, `end ${{label}}\\n`);
+                clearInterval(timer);
+              }}
+            }}, 50);
+        """)
+        light_code = f'require("node:fs").appendFileSync({json.dumps(str(log))}, {json.dumps("light" + chr(10))})'
+        self.fake("codex", f"""
+            import json, pathlib, subprocess, sys
+            label = sys.stdin.read().splitlines()[0]
+            if label == 'light':
+                subprocess.run([{node!r}, '-e', {light_code!r}], check=True)
+            else:
+                subprocess.run([{node!r}, {str(compiler)!r}, label], check=True)
+            pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(label)
+            print(json.dumps({{"type":"thread.started","thread_id":"fixture-thread"}}))
+        """)
+        first = self.start("first", "first")["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not log.exists():
+            time.sleep(0.05)
+        self.assertEqual(log.read_text().splitlines(), ["start first"])
+        second = self.start("second", "second")["id"]
+        second_state = self.wait_for(second, {"running"})
+        stderr = pathlib.Path(second_state["run_dir"]) / "stderr.log"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and (not stderr.exists() or "等待资源名额" not in stderr.read_text()):
+            time.sleep(0.05)
+        self.assertIn("等待资源名额", stderr.read_text())
+        light = self.start("light", "light")["id"]
+        self.assertEqual(self.wait_for(light, {"done", "failed"})["status"], "done")
+        self.assertEqual(log.read_text().splitlines(), ["start first", "light"])
+        release.touch()
+        self.wait_for(first, {"done"})
+        self.wait_for(second, {"done"})
+        self.assertEqual(log.read_text().splitlines(), ["start first", "light", "end first", "start second", "end second"])
 
     def test_start_wait_returns_completed_result_and_keeps_existing_worktree(self):
         final = self.start("跟踪到结束", "实际产物", "--wait")
@@ -500,6 +805,46 @@ class DevAgentsTest(unittest.TestCase):
         import shlex
         self.assertEqual(shlex.split(safe["overwrite"]["CommandLine"])[-1], "$(id); 文本")
         self.assertEqual(gate("command_status")["decision"], "allow")
+        self.assertEqual(gate("run_command", CommandLine="dev-agents notifications --unread")["decision"], "allow")
+
+    def test_controller_notifications_keep_unread_messages_and_deduplicate_hooks(self):
+        import controller_notifications as notifications
+        from unittest.mock import patch
+
+        path = self.root / "transcript.jsonl"
+        payload = {"conversationId": "fixture-controller", "transcriptPath": str(path)}
+
+        def append(index, content, kind="PLANNER_RESPONSE"):
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({
+                    "type": kind, "source": "MODEL", "status": "DONE",
+                    "created_at": f"2026-01-01T00:00:{index:02d}Z", "content": content,
+                }) + "\n")
+
+        append(1, "旧历史")
+        with patch.object(notifications, "STATE_DIR", self.state), patch.object(notifications, "send_desktop") as desktop:
+            notifications.initialize(payload)
+            append(2, "第一条新消息")
+            notifications.collect(payload)
+            notifications.collect(payload)  # Stop 和 PostInvocation 可能读取同一回应。
+            append(3, "内部工具数据", "TOOL")
+            append(4, "第二条新消息")
+            notifications.collect(payload)
+            question = dict(payload, toolCall={"id": "question-1", "name": "ask_user",
+                                                "args": {"Question": "是否批准方案？"}})
+            notifications.tool_message(question)
+            notifications.tool_message(question)
+            delivered = [call.args[0] for call in desktop.call_args_list if call.args[0]]
+            self.assertEqual(delivered, [
+                [("message", "第一条新消息")], [("message", "第二条新消息")],
+                [("question", "是否批准方案？")],
+            ])
+            unread = json.loads(self.cli("notifications", "--unread"))
+            self.assertEqual([row["body"] for row in unread],
+                             ["是否批准方案？", "第二条新消息", "第一条新消息"])
+            self.assertEqual(len(json.loads(self.cli("notifications", "--unread", "--limit", "1",
+                                                     "--mark-read"))), 1)
+            self.assertEqual(len(notifications.inbox(20, unread=True)), 2)
 
     def test_analysis_only_requires_new_authorization_in_same_owner_session(self):
         plan = self.prepare("READY\n模型误把分析当成实施", "--analysis-only")
@@ -566,6 +911,8 @@ class DevAgentsTest(unittest.TestCase):
         merged = json.loads(hooks.read_text())
         self.assertTrue(merged["existing"]["enabled"])
         self.assertIn("PreToolUse", merged["dev-agents-controller"])
+        self.assertIn("PostInvocation", merged["dev-agents-controller"])
+        self.assertIn("Stop", merged["dev-agents-controller"])
         subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
 
 
