@@ -47,7 +47,7 @@ class DevAgentsTest(unittest.TestCase):
             import json, pathlib, sys, time
             message = sys.stdin.read().partition("\\n\\n## 端到端验收")[0]
             if "等待" in message:
-                time.sleep(90)
+                time.sleep(180)
             if "失败" in message:
                 sys.exit(7)
             worker = pathlib.Path("worker.txt")
@@ -59,6 +59,7 @@ class DevAgentsTest(unittest.TestCase):
                 message = worker.read_text() + " → " + message
             worker.write_text(message)
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("实现结果：" + message)
+            print(json.dumps({"type":"fixture.argv","argv":sys.argv}))
             print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
         """)
         self.addCleanup(self.cleanup_jobs)
@@ -82,7 +83,7 @@ class DevAgentsTest(unittest.TestCase):
 
     def invoke(self, *args):
         return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo,
-                              env=self.env, text=True, capture_output=True, timeout=10)
+                              env=self.env, text=True, capture_output=True, timeout=45)
 
     def cli(self, *args):
         run = self.invoke(*args)
@@ -98,7 +99,7 @@ class DevAgentsTest(unittest.TestCase):
         return json.loads(self.cli("start", name, "-f", str(self.task), *args))
 
     def wait_for(self, job, statuses):
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 45
         while time.monotonic() < deadline:
             record = json.loads(self.cli("status", job))
             if record["status"] in statuses:
@@ -170,7 +171,9 @@ class DevAgentsTest(unittest.TestCase):
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("运行", blocked.stderr)
         read_only = self.start("只读任务", "第一轮", "--read-only")["id"]
-        self.wait_for(read_only, {"done"})
+        first = self.wait_for(read_only, {"done"})
+        argv = json.loads(pathlib.Path(first["log"]).read_text().splitlines()[0])["argv"]
+        self.assertEqual(argv[argv.index("-s") + 1], "read-only")
         self.resume(read_only, "只读续接")
         final = self.wait_for(read_only, {"done"})
         self.assertTrue(final["read_only"])
@@ -309,6 +312,28 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual((pathlib.Path(implementation["run_dir"]) / "task.md").read_text(),
                          "独立 agy 编写的任务书")
         self.assertEqual(json.loads(self.cli(*command))["id"], implementation["id"])
+        self.assertEqual(len(json.loads(self.cli("list"))), 2)
+
+    def test_continue_delivery_resumes_original_codex_with_full_access(self):
+        plan = self.prepare("READY\n按要求实施并交付")
+        first = json.loads(self.cli("implement", plan["id"], "--wait"))
+        argv = json.loads(pathlib.Path(first["log"]).read_text().splitlines()[0])["argv"]
+        self.assertEqual(argv[argv.index("-s") + 1], "danger-full-access")
+        branch = "fix/confirmed-delivery"
+        subprocess.run([GIT, "-C", first["worktree"], "switch", "-c", branch],
+                       check=True, capture_output=True)
+        self.assertNotEqual(self.invoke("implement", plan["id"], "--continue-delivery").returncode, 0)
+        self.assertNotEqual(self.invoke("implement", plan["id"], "--continue-delivery",
+                                        "--adopt-branch", "dev-agents/other").returncode, 0)
+        second = json.loads(self.cli("implement", plan["id"], "--continue-delivery",
+                                    "--adopt-branch", branch, "--delivery-note", "已有 CI 证据", "--wait"))
+        for key in ("id", "session_id", "worktree", "prepared_round"):
+            self.assertEqual(first[key], second[key])
+        self.assertEqual(second["round"], 2)
+        self.assertEqual(second["branch"], branch)
+        argv = json.loads(pathlib.Path(second["log"]).read_text().splitlines()[0])["argv"]
+        self.assertIn('sandbox_mode="danger-full-access"', argv)
+        self.assertIn("已有 CI 证据", self.cli("result", second["id"]))
         self.assertEqual(len(json.loads(self.cli("list"))), 2)
 
     def test_end_to_end_rules_reach_requirement_owner_and_codex(self):

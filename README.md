@@ -54,6 +54,7 @@ python3 install.py
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
 | `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给 Codex，续接时复用原 Codex 会话和 worktree。 |
+| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原 Codex 会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
 | `dev-agents list --query <关键词>` | 在历史任务、任务书和结果中找到原负责人。 |
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
@@ -83,6 +84,8 @@ python3 install.py
 任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。项目索引由工作台单独保留。
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
+
+Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用 `read-only`。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 
 ## 开发与测试
 

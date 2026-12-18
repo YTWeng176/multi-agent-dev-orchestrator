@@ -17,7 +17,7 @@ import uuid
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from dev_agents_config import (
-    ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_HOSTS, CONTROLLER_MODEL, DISPATCHER,
+    ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_HOSTS, CODEX_IMPLEMENTATION_SANDBOX, CONTROLLER_MODEL, DISPATCHER,
     LEGACY_CLAUDE_HOSTS, PARALLEL_JOBS, STATE_DIR, WORKSPACE, rule_text,
 )
 
@@ -337,6 +337,8 @@ def implementation_id(plan_id):
 
 
 def implement(args):
+    if args.delivery_note and not args.continue_delivery:
+        raise ValueError("交付备注需要同时使用 --continue-delivery")
     plan_job = job_directory(args.id)
     with pending_lock(plan_job), (plan_job / "lease").open("a") as lease:
         try:
@@ -366,10 +368,23 @@ def implement(args):
             state = read_state(job)
             if state.get("prepared_from") != args.id:
                 raise ValueError("实施任务已被占用")
-            if state["prepared_round"] == plan_round:
+            if state["prepared_round"] == plan_round and not args.continue_delivery:
+                if args.adopt_branch:
+                    raise ValueError("同一轮交付续接请同时使用 --continue-delivery")
                 return status(job)
+            if args.continue_delivery and state["prepared_round"] == plan_round:
+                brief = (
+                    "继续原任务已授权的开发交付。保留本会话的修改、工作区、验收证据及已确认决策，"
+                    "先查实际分支、提交、既有 PR 和当前候选；按仓库规范补齐尚未完成的验证、Git 提交、"
+                    "推送、PR 创建或更新、CI 及独立评审。已完成且仍适用的证据复用，"
+                    "按原授权处理必修问题。待决事项如实保留，项目权限和生产操作限制继续适用。"
+                )
+            if args.delivery_note:
+                brief += "\n\n交付补充信息：\n" + args.delivery_note
             return resume_job(job, brief, args.timeout, prepared_round=plan_round,
-                              owner_session=owner_session)
+                              owner_session=owner_session, adopt_branch=args.adopt_branch)
+        if args.continue_delivery or args.adopt_branch:
+            raise ValueError("交付续接和分支登记需要已有 Codex 实施任务")
         binary("codex")
         state = new_job("codex", plan["name"], args.timeout or 3600, job_id)
         state.update(
@@ -382,7 +397,7 @@ def implement(args):
 
 
 def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_session=None,
-               consultation=None, review_required=False):
+               consultation=None, review_required=False, adopt_branch=None):
     with (job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -402,8 +417,10 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         session_id = state.get("session_id")
         if not isinstance(session_id, str) or not session_id.strip():
             raise ValueError("原任务没有可续接的会话 ID，请先查看原任务日志")
+        if adopt_branch and (state["backend"] != "codex" or state["read_only"] or not state.get("worktree")):
+            raise ValueError("仅可登记原 Codex 实施工作区当前分支")
         if state.get("worktree"):
-            check_resume_worktree(state)
+            check_resume_worktree(state, adopt_branch)
         linked_worktree = None
         if state.get("purpose") == "requirement":
             linked_job = ROOT / "jobs" / implementation_id(state["id"])
@@ -430,6 +447,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         state.pop("error", None)
         previous_handoff = state.pop("handoff_status", None)
         state.update(round=number, result=str(folder / "result.md"), log=str(folder / "events.log"))
+        if adopt_branch:
+            state["branch"] = adopt_branch
         if timeout is not None:
             state["timeout"] = timeout
         if state.get("purpose") == "requirement":
@@ -460,12 +479,14 @@ def execution_slot(job):
     yield False
 
 
-def check_resume_worktree(state):
+def check_resume_worktree(state, adopt_branch=None):
     repo, worktree = Path(state["repo"]), Path(state["worktree"])
     check_worktree(repo, worktree)
     if not state["read_only"]:
         branch = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
-        if branch != state["branch"]:
+        if adopt_branch and adopt_branch != branch:
+            raise ValueError("登记的分支必须与原工作区当前检出的任务分支完全一致")
+        if branch != (adopt_branch or state["branch"]):
             raise ValueError(f"原工作区分支已变更，任务分支应为 {state['branch']}")
 
 
@@ -483,7 +504,9 @@ def create_worktree(state):
 def codex_command(folder, state):
     worktree = Path(state["worktree"])
     argv = [binary("codex"), "-a", "never", "exec"]
-    sandbox = "read-only" if state["read_only"] else "workspace-write"
+    sandbox = "read-only" if state["read_only"] else CODEX_IMPLEMENTATION_SANDBOX
+    if not state["read_only"] and sandbox not in {"workspace-write", "danger-full-access"}:
+        raise ValueError("codex_implementation_sandbox 配置无效")
     output = ["--json", "-o", str(folder / "result.md")]
     if state.get("round", 1) > 1:
         check_resume_worktree(state)
@@ -816,6 +839,9 @@ def main():
     review.add_argument("--wait", action="store_true", help="提交后等待第二意见")
     dispatch = sub.add_parser("implement", help="按需求任务 ID 把 agy 的任务书交给 Codex")
     dispatch.add_argument("id")
+    dispatch.add_argument("--continue-delivery", action="store_true", help="在已有原 Codex 会话续接同一轮未完成的交付")
+    dispatch.add_argument("--delivery-note", help="原任务交付阶段的补充证据或状态")
+    dispatch.add_argument("--adopt-branch", help="登记原实施工作区当前的个人任务分支")
     dispatch.add_argument("--timeout", type=positive_integer, help="覆盖实施超时秒数")
     dispatch.add_argument("--wait", action="store_true", help="提交后等待本轮结果")
     follow_up = sub.add_parser("resume", help="在原 Codex 或 agy 会话继续任务")

@@ -17,5 +17,6 @@
 - 新需求用 `prepare "任务名" --text <用户原话> --repo <仓库> --base <基线> --wait` 交给独立 agy。只分析加 `--analysis-only`，复杂方案加 `--review-required`。
 - 历史需求用 `list --query <关键词>`、`status <ID>` 和 `result <ID>` 查回原负责人。续接用 `resume <ID> --text <追加需求> --wait`。仍在运行时用 `defer <ID> --text <追加需求>`，完成后查 `pending <ID>`，再用 `resume <ID> --pending --wait`。
 - 方案交叉讨论用 `plan-review`，将意见接回原需求 agy。确认实施授权和方案就绪后使用 `implement <ID> --wait` 派 Codex。相关任务 ID、原会话和 worktree 都保存在本机。
+- 原 Codex 的提交、推送、PR、CI 或评审未完成时，使用 `implement <原需求ID> --continue-delivery --wait` 续接原实施会话。
 - 通过原生后台命令带 `--wait` 跟进，收到结果后依据实际验收证据判断完成。若有实际缺项，继续交给负责 Agent。
 - 项目 Git 身份和基线使用独立的 `git -C <仓库> rev-parse --show-toplevel`、`git -C <仓库> remote get-url origin`、`git -C <仓库> fetch origin <分支>`、`git -C <仓库> rev-parse <引用>` 核对。项目细则由负责人阅读。

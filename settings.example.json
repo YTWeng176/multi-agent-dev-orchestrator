@@ -3,6 +3,7 @@
   "controller_model": "gemini-4-neon-medium",
   "analysis_model": "gemini-4-neon-high",
   "parallel_jobs": 20,
+  "codex_implementation_sandbox": "danger-full-access",
   "branch_prefix": "dev-agents/",
   "claude_hosts": {}
 }

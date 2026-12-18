@@ -25,7 +25,8 @@ REMINDER = (
     "无论对话多长、用户说你去查或改，都交给需求 agy；复杂方案走独立评议，实施/实测/PR 交给 Codex。"
     "业务源码、服务器、DB、GitHub、测试和方案分析由负责人操作。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
-    "发现待补充先处理再 implement。对历史需求用 list --query 查找。"
+    "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原 Codex。"
+    "对历史需求用 list --query 查找。"
 )
 DENY = (
     "总管工具仅负责派活与跟进。请用 dev-agents prepare/resume/defer/plan-review/implement "
