@@ -14,7 +14,7 @@ STATE = STATE_DIR
 COMMANDS = {
     "prepare", "resume", "defer", "pending", "plan-review", "implement",
     "ask-claude", "list", "status", "result", "wait", "log", "cancel", "doctor", "rules", "notifications",
-    "storage", "close",
+    "storage", "close", "delivery",
 }
 STATUS_TOOLS = {
     "command_status", "check_command_status", "wait_for_command",
@@ -30,7 +30,7 @@ REMINDER = (
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
     "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原 Codex。"
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
-    "真实验收完成且 PR 已合并时用 close 原需求ID --pr <链接> --evidence <验收证据> 登记交付闭环。"
+    "真实验收与独立评审完成时用 delivery 原需求ID --pr <链接> --evidence <验收证据> 登记候选，合并后自动识别。"
     "对历史需求用 list --query 查找。"
 )
 DENY = (

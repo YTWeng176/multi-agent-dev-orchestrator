@@ -458,6 +458,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         state.pop("exit_code", None)
         state.pop("error", None)
         state.pop("delivery_closed", None)
+        state.pop("delivery_verified", None)
         previous_handoff = state.pop("handoff_status", None)
         state.update(round=number, result=str(folder / "result.md"), log=str(folder / "events.log"))
         if adopt_branch:
@@ -869,6 +870,22 @@ def storage_records():
     return records
 
 
+def delivery_pr(url):
+    if not re.fullmatch(r"https://github\.com/[^/]+/[^/]+/pull/\d+/?", url):
+        raise ValueError("交付记录中的 PR 链接无效")
+    return json.loads(subprocess.check_output([
+        binary("gh"), "pr", "view", url, "--json", "state,mergedAt,headRefOid,headRefName,url",
+    ], text=True, timeout=30))
+
+
+def merged_delivery(verified, info):
+    if info.get("state") != "MERGED" or not info.get("mergedAt"):
+        return None
+    # 从验收登记或合并时间中较晚的一刻开始计算保留期。
+    times = (verified["verified_at"], info["mergedAt"])
+    return dict(verified, closed_at=min(times, key=storage.age_hours))
+
+
 def record_delivery(args):
     owner_job = job_directory(args.id)
     owner = read_state(owner_job)
@@ -900,19 +917,22 @@ def record_delivery(args):
         pr = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)/?", args.pr, re.I)
         if not match or not pr or match.group(1).lower() != pr.group(1).lower():
             raise ValueError("PR 必须属于该任务 GitHub 仓库")
-        info = json.loads(subprocess.check_output([
-            binary("gh"), "pr", "view", args.pr, "--json", "state,mergedAt,headRefOid,headRefName,url",
-        ], text=True, timeout=30))
+        info = delivery_pr(args.pr)
         head = git(worktree, "rev-parse", "HEAD")
         branch = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
-        if (info.get("state") != "MERGED" or not info.get("mergedAt") or info.get("headRefOid") != head
+        if (info.get("state") not in {"OPEN", "MERGED"} or info.get("headRefOid") != head
                 or info.get("headRefName") != branch):
-            raise ValueError("PR 未合并，或当前工作区提交及分支与已合并 PR 不一致")
+            raise ValueError("PR 状态、提交或分支与当前实施工作区不一致")
+        verified = {"pr": info["url"], "head": head, "round": state.get("round", 1),
+                    "evidence": args.evidence, "verified_at": timestamp()}
+        closed = merged_delivery(verified, info)
+        if args.command == "close" and not closed:
+            raise ValueError("PR 尚未合并，可先使用 delivery 登记已通过的验收")
         state["branch"] = branch
-        state["delivery_closed"] = {"pr": info["url"], "head": head, "round": state.get("round", 1),
-                                    "evidence": args.evidence, "closed_at": timestamp()}
+        state["delivery_verified"] = verified
+        state["delivery_closed"] = closed
         write_state(job / "state.json", state)
-        return {"id": state["id"], "delivery_closed": state["delivery_closed"]}
+        return {"id": state["id"], "delivery_verified": verified, "delivery_closed": closed}
 
 
 def maintenance(args):
@@ -933,7 +953,7 @@ def maintenance(args):
                 return {"scheduled_recently": True}
             write_state(marker, {"started_at": timestamp()})
         report = {"apply": args.apply, "policy": config, "archive_candidates": [], "archived": [],
-                  "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
+                  "newly_closed": [], "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
         reasons = Counter()
         records = storage_records()
         groups = {}
@@ -979,7 +999,25 @@ def maintenance(args):
                             reasons["只读快照仍在保留期"] += 1
                             continue
                     else:
+                        if state.get("prepared_from"):
+                            owner = read_state(job_directory(state["prepared_from"]))
+                            if owner.get("round", 1) != state.get("prepared_round"):
+                                reasons["原需求已有新轮次待实施"] += 1
+                                continue
                         closed = state.get("delivery_closed") or {}
+                        verified = state.get("delivery_verified") or {}
+                        if not closed and verified.get("round") == state.get("round", 1):
+                            info = delivery_pr(verified["pr"])
+                            check_worktree(Path(state["repo"]), Path(state["worktree"]))
+                            actual_head = git(state["worktree"], "rev-parse", "HEAD")
+                            if (info.get("headRefOid") == verified["head"] == actual_head
+                                    and info.get("headRefName") == state.get("branch")):
+                                closed = merged_delivery(verified, info) or {}
+                            if closed:
+                                report["newly_closed"].append(state["id"])
+                                if args.apply:
+                                    state["delivery_closed"] = closed
+                                    write_state(job / "state.json", state)
                         if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
                             reasons["实施任务尚未登记已合并和验收闭环或仍在保留期"] += 1
                             continue
@@ -1099,6 +1137,10 @@ def main():
     close.add_argument("id", help="原需求 ID 或独立 Codex 任务 ID")
     close.add_argument("--pr", required=True, help="已合并 PR 的 GitHub URL")
     close.add_argument("--evidence", required=True, help="当前候选的实际验收证据")
+    delivery = sub.add_parser("delivery", help="登记已验收的 PR 候选，自动等待合并后回收")
+    delivery.add_argument("id", help="原需求 ID 或独立 Codex 任务 ID")
+    delivery.add_argument("--pr", required=True, help="当前 GitHub PR 的 URL")
+    delivery.add_argument("--evidence", required=True, help="当前候选的实际验收与评审证据")
     internal = sub.add_parser("_worker")
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
@@ -1139,7 +1181,7 @@ def main():
         show(inbox(args.limit, args.unread, args.mark_read))
     elif args.command == "storage":
         show(maintenance(args))
-    elif args.command == "close":
+    elif args.command in {"close", "delivery"}:
         show(record_delivery(args))
     elif args.command == "log":
         from collections import deque

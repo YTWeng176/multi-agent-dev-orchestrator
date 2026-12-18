@@ -996,6 +996,31 @@ class DevAgentsTest(unittest.TestCase):
                                                         [("read", old, "message", "已读历史")]), [])
             self.assertEqual([row["body"] for row in notifications.inbox(20)], ["未读事项"])
 
+    def test_storage_automatically_detects_merge_of_verified_candidate(self):
+        from datetime import datetime, timedelta, timezone
+        first = self.start("待合并", "原代码", "--wait")
+        job, worktree = pathlib.Path(first["run_dir"]), pathlib.Path(first["worktree"])
+        subprocess.run([GIT, "-C", str(worktree), "add", "worker.txt"], check=True)
+        subprocess.run([GIT, "-C", str(worktree), "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                       check=True, capture_output=True)
+        head = subprocess.check_output([GIT, "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        pr = "https://github.com/example/project/pull/2"
+        old = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+        info = {"state": "OPEN", "headRefOid": head, "headRefName": first["branch"], "url": pr}
+        self.fake("gh", f"import json\nprint(json.dumps({info!r}))\n")
+        result = json.loads(self.cli("delivery", first["id"], "--pr", pr, "--evidence", "验收评审通过"))
+        self.assertIsNone(result["delivery_closed"])
+        self.assertNotIn(first["id"], json.loads(self.cli("storage", "--apply"))["archived"])
+        state = json.loads((job / "state.json").read_text())
+        state["delivery_verified"]["verified_at"] = old
+        (job / "state.json").write_text(json.dumps(state))
+        info.update(state="MERGED", mergedAt=old)
+        self.fake("gh", f"import json\nprint(json.dumps({info!r}))\n")
+        report = json.loads(self.cli("storage", "--apply"))
+        self.assertIn(first["id"], report["newly_closed"])
+        self.assertIn(first["id"], report["archived"])
+
     def test_analysis_only_requires_new_authorization_in_same_owner_session(self):
         plan = self.prepare("READY\n模型误把分析当成实施", "--analysis-only")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)

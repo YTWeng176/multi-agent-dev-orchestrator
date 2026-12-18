@@ -20,5 +20,5 @@
 - 原 Codex 的提交、推送、PR、CI 或评审未完成时，使用 `implement <原需求ID> --continue-delivery --wait` 续接原实施会话。
 - 通过原生后台命令带 `--wait` 跟进，收到结果后依据实际验收证据判断完成。若有实际缺项，继续交给负责 Agent。
 - 总管的可见回复和提问会自动发送桌面通知并保存在本机。用户询问漏看的内容时，用 `notifications --unread` 查看记录，用户确认后可用 `--mark-read` 标记已读。
-- 实际验收完成且 PR 已合并后，用 `close <原需求ID> --pr <已合并PR链接> --evidence <验收记录>` 登记闭环。工作台自动回收符合保留条件的工作区，需要时用 `storage` 查看预览和占用。
+- 实际验收和独立评审完成后，用 `delivery <原需求ID> --pr <PR链接> --evidence <验收记录>` 登记候选。工作台自动识别已合并版本并回收符合保留条件的工作区，需要时用 `storage` 查看预览和占用。
 - 项目 Git 身份和基线使用独立的 `git -C <仓库> rev-parse --show-toplevel`、`git -C <仓库> remote get-url origin`、`git -C <仓库> fetch origin <分支>`、`git -C <仓库> rev-parse <引用>` 核对。项目细则由负责人阅读。
