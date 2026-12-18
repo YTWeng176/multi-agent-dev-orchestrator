@@ -1,0 +1,546 @@
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = pathlib.Path(__file__).with_name("dev-agents")
+GIT = "/usr/bin/git"
+
+
+class DevAgentsTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name).resolve()
+        self.state = self.root / "state"
+        self.bins = self.root / "bin"
+        self.repo = self.root / "repo"
+        self.config = self.root / "config"
+        self.workspace = self.root / "workspace"
+        self.bins.mkdir()
+        self.repo.mkdir()
+        self.config.mkdir()
+        (self.workspace / ".agents").mkdir(parents=True)
+        (self.workspace / ".agents/hooks.json").write_text(json.dumps({
+            "dev-agents-controller": {"PreInvocation": [{}], "PreToolUse": [{}]}
+        }))
+        (self.config / "settings.json").write_text(json.dumps({
+            "workspace": str(self.workspace),
+            "claude_hosts": {"review-node": {"host": "review-node", "jump_host": "relay-node",
+                                               "shell": "/bin/bash"}},
+        }))
+        self.env = dict(os.environ, DEV_AGENTS_STATE_DIR=str(self.state),
+                        DEV_AGENTS_CONFIG_DIR=str(self.config))
+        self.env["PATH"] = f"{self.bins}:/usr/bin:/bin"
+        self.task = self.root / "task.md"
+        self.task.write_text("测试任务", encoding="utf-8")
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "test@example.invalid")
+        self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Base")
+        self.fake("codex", """
+            import json, pathlib, sys, time
+            message = sys.stdin.read().partition("\\n\\n## 端到端验收")[0]
+            if "等待" in message:
+                time.sleep(90)
+            if "失败" in message:
+                sys.exit(7)
+            worker = pathlib.Path("worker.txt")
+            if "resume" in sys.argv:
+                assert "fixture-thread" in sys.argv
+                assert worker.is_file()
+                if "只读续接" in message:
+                    assert 'sandbox_mode="read-only"' in sys.argv
+                message = worker.read_text() + " → " + message
+            worker.write_text(message)
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("实现结果：" + message)
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+        """)
+        self.addCleanup(self.cleanup_jobs)
+
+    def cleanup_jobs(self):
+        for item in self.state.glob("jobs/*/state.json"):
+            record = json.loads(item.read_text())
+            if record["status"] in {"queued", "preparing", "running"}:
+                self.cli("cancel", record["id"])
+                self.wait_for(record["id"], {"cancelled", "failed", "done"})
+        self.temp.cleanup()
+
+    def git(self, *args):
+        return subprocess.check_output([GIT, "-C", str(self.repo), *args], text=True).strip()
+
+    def fake(self, name, body):
+        import textwrap
+        path = self.bins / name
+        path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(body), encoding="utf-8")
+        path.chmod(0o700)
+
+    def invoke(self, *args):
+        return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=self.repo,
+                              env=self.env, text=True, capture_output=True, timeout=10)
+
+    def cli(self, *args):
+        run = self.invoke(*args)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def resume(self, job, message, *options):
+        self.task.write_text(message, encoding="utf-8")
+        return json.loads(self.cli("resume", job, "-f", str(self.task), *options))
+
+    def start(self, name, task="测试任务", *args):
+        self.task.write_text(task, encoding="utf-8")
+        return json.loads(self.cli("start", name, "-f", str(self.task), *args))
+
+    def wait_for(self, job, statuses):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            record = json.loads(self.cli("status", job))
+            if record["status"] in statuses:
+                return record
+            time.sleep(0.1)
+        self.fail(f"{job} 未达到 {statuses}，当前 {record}")
+
+    def test_writes_in_worktree_and_preserves_local_workspace(self):
+        (self.repo / "user-notes").write_text("keep")
+        self.git("update-ref", "refs/remotes/origin/dev", "HEAD")
+        origin = self.git("rev-parse", "origin/dev")
+        self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Advance")
+        job = self.start("隔离任务")["id"]
+        state = self.wait_for(job, {"done"})
+        self.assertEqual(state["base_commit"], origin)
+        self.assertEqual(state["session_id"], "fixture-thread")
+        self.assertTrue((pathlib.Path(state["worktree"]) / "worker.txt").is_file())
+        self.assertFalse((self.repo / "worker.txt").exists())
+        self.assertEqual((self.repo / "user-notes").read_text(), "keep")
+        self.assertIn("实现结果", self.cli("result", job))
+        self.assertEqual((self.state / "jobs" / job / "task.md").stat().st_mode & 0o777, 0o600)
+
+    def test_rejects_explicit_core_worktree_before_creating_a_checkout(self):
+        self.git("config", "core.worktree", str(self.repo))
+        (self.repo / "notes.txt").write_text("keep")
+        result = self.invoke("start", "配置异常", "-f", str(self.task))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("core.worktree", result.stderr)
+        self.assertFalse((self.state / "worktrees").exists())
+        self.assertEqual((self.repo / "notes.txt").read_text(), "keep")
+
+    def test_worker_checks_git_root_before_starting_codex(self):
+        self.fake("git", """
+            import os, pathlib, sys
+            args = sys.argv[1:]
+            if args[-1] == "--show-toplevel" and pathlib.Path(args[1]).parent.name == "worktrees":
+                print(pathlib.Path(args[1]).parents[2] / "repo")
+            else:
+                os.execv("/usr/bin/git", ["/usr/bin/git", *args])
+        """)
+        job = self.start("工作区指错")["id"]
+        record = self.wait_for(job, {"failed", "done"})
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("工作区", record["error"])
+        self.assertFalse((pathlib.Path(record["worktree"]) / "worker.txt").exists())
+
+    def test_resumes_existing_task_and_preserves_round_one(self):
+        job = self.start("返工任务", "第一轮")["id"]
+        first = self.wait_for(job, {"done"})
+        # Old installations did not store a round number.
+        state_path = pathlib.Path(first["run_dir"]) / "state.json"
+        first.pop("round", None)
+        state_path.write_text(json.dumps(first))
+        queued = self.resume(job, "补测试")
+        second = self.wait_for(job, {"done"})
+        self.assertEqual(queued["id"], job)
+        self.assertEqual(second["round"], 2)
+        self.assertEqual(second["worktree"], first["worktree"])
+        self.assertEqual(second["session_id"], first["session_id"])
+        self.assertIn("第一轮 → 补测试", self.cli("result", job))
+        self.assertIn("第一轮", pathlib.Path(first["result"]).read_text())
+        self.assertNotIn("补测试", pathlib.Path(first["result"]).read_text())
+        self.assertTrue(pathlib.Path(first["log"]).is_file())
+
+    def test_resume_rejects_running_task_and_keeps_read_only_sandbox(self):
+        active = self.start("占位", "等待")["id"]
+        self.wait_for(active, {"running"})
+        blocked = self.invoke("resume", active, "-f", str(self.task))
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("运行", blocked.stderr)
+        read_only = self.start("只读任务", "第一轮", "--read-only")["id"]
+        self.wait_for(read_only, {"done"})
+        self.resume(read_only, "只读续接")
+        final = self.wait_for(read_only, {"done"})
+        self.assertTrue(final["read_only"])
+
+    def test_twenty_jobs_can_run_and_next_job_waits_for_a_slot(self):
+        self.assertEqual(json.loads(self.cli("doctor"))["parallel_jobs"], 20)
+        running = [self.start(f"占位 {number}", "等待")["id"] for number in range(20)]
+        for job in running:
+            self.wait_for(job, {"running"})
+        next_job = self.start("第 21 项")["id"]
+        self.assertEqual(json.loads(self.cli("status", next_job))["status"], "queued")
+        self.cli("cancel", running[0])
+        self.wait_for(running[0], {"cancelled"})
+        self.wait_for(next_job, {"done"})
+        self.assertEqual(json.loads(self.cli("status", running[1]))["status"], "running")
+
+    def test_start_wait_returns_completed_result_and_keeps_existing_worktree(self):
+        final = self.start("跟踪到结束", "实际产物", "--wait")
+        self.assertEqual(final["status"], "done")
+        self.assertIn("实际产物", pathlib.Path(final["result"]).read_text())
+        self.assertTrue((pathlib.Path(final["worktree"]) / "worker.txt").is_file())
+        self.assertFalse((self.repo / "worker.txt").exists())
+
+    def test_resume_wait_returns_the_followup_result(self):
+        job = self.start("先提交")["id"]
+        first = self.wait_for(job, {"done"})
+        final = self.resume(job, "追加验收", "--wait")
+        self.assertEqual(final["round"], 2)
+        self.assertEqual(final["session_id"], first["session_id"])
+        self.assertEqual(final["status"], "done")
+        self.assertIn("追加验收", pathlib.Path(final["result"]).read_text())
+
+    def test_wait_for_existing_job_returns_failure_and_diagnostics(self):
+        job = self.start("失败任务", "失败")["id"]
+        run = self.invoke("wait", job)
+        self.assertNotEqual(run.returncode, 0)
+        final = json.loads(run.stdout)
+        self.assertEqual(final["status"], "failed")
+        self.assertEqual(final["exit_code"], 7)
+        self.assertTrue(pathlib.Path(final["log"]).exists())
+
+    def test_start_wait_reports_worker_timeout(self):
+        self.task.write_text("等待", encoding="utf-8")
+        run = self.invoke("start", "超时任务", "-f", str(self.task), "--wait", "--timeout", "1")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(json.loads(run.stdout)["error"], "执行超过 1 秒")
+
+    def test_failed_exit_and_timeout_are_reported(self):
+        broken = self.start("失败任务", "失败")["id"]
+        self.assertEqual(self.wait_for(broken, {"failed"})["exit_code"], 7)
+        slow = self.start("超时任务", "等待", "--timeout", "1")["id"]
+        self.assertEqual(self.wait_for(slow, {"failed"})["error"], "执行超过 1 秒")
+
+    def test_agy_analyzes_explicit_repo_and_returns_before_cli_exit(self):
+        analysis_repo = self.root / "analysis-repo"
+        self.git("clone", "-q", ".", str(analysis_repo))
+        (analysis_repo / "evidence.txt").write_text("已找到证据", encoding="utf-8")
+        self.fake("agy", """
+            import json, pathlib, sys, time
+            assert sys.argv[sys.argv.index("--model") + 1] == "gemini-4-neon-high"
+            assert sys.argv[sys.argv.index("--mode") + 1] == "plan"
+            assert "--dangerously-skip-permissions" not in sys.argv
+            assert "测试任务" not in " ".join(sys.argv)
+            request = json.load(sys.stdin)
+            assert request["event"] == "user"
+            assert "测试任务" in str(request["message"]["content"])
+            print(json.dumps({"event": "init", "conversation_id": "fixture-agy"}), flush=True)
+            print(json.dumps({"event": "result", "result": {
+                "status": "SUCCESS",
+                "response": pathlib.Path("evidence.txt").read_text(encoding="utf-8"),
+            }}), flush=True)
+            time.sleep(90)
+        """)
+        output = self.cli("ask-agy", "查证据", "-f", str(self.task),
+                          "--repo", str(analysis_repo), "--wait", "--timeout", "5")
+        state = json.loads(output)
+        self.assertEqual(state["backend"], "agy")
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["session_id"], "fixture-agy")
+        self.assertEqual(self.cli("result", state["id"]).strip(), "已找到证据")
+        self.assertTrue((analysis_repo / "evidence.txt").is_file())
+        self.assertFalse((self.state / "worktrees").exists())
+
+    def test_agy_exit_without_result_is_reported_as_failure(self):
+        self.fake("agy", """
+            print('{"event":"init","conversation_id":"fixture-agy"}', flush=True)
+        """)
+        output = self.invoke("ask-agy", "分析未完成", "-f", str(self.task), "--wait")
+        self.assertNotEqual(output.returncode, 0)
+        state = json.loads(output.stdout)
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("结束事件", state["error"])
+
+    def test_agy_reports_error_result_instead_of_completed(self):
+        self.fake("agy", """
+            import json
+            print(json.dumps({"event": "result", "result": {
+                "status": "ERROR", "error": "fixture unavailable",
+            }}), flush=True)
+        """)
+        output = self.invoke("ask-agy", "分析失败", "-f", str(self.task), "--wait")
+        self.assertNotEqual(output.returncode, 0)
+        state = json.loads(output.stdout)
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("fixture unavailable", state["error"])
+
+    def prepare(self, answer, *args):
+        self.fake("agy", f"""
+            import json, sys, time
+            prompt = json.load(sys.stdin)["message"]["content"][0]["text"]
+            assert sys.argv[sys.argv.index("--model") + 1] == "gemini-4-neon-high"
+            if "--conversation" in sys.argv:
+                assert sys.argv[sys.argv.index("--conversation") + 1] == "fixture-owner"
+                assert "补充要求" in prompt
+                if "模拟后台处理" in prompt:
+                    time.sleep(2)
+                answer = "READY\\n补充后的任务书"
+            else:
+                assert "测试任务" in prompt
+                answer = {answer!r}
+            print(json.dumps({{"event": "result", "result": {{
+                "status": "SUCCESS", "conversation_id": "fixture-owner",
+                "response": answer,
+            }}}}), flush=True)
+        """)
+        return json.loads(self.cli("prepare", "需求验收", "-f", str(self.task),
+                                   "--base", "HEAD", "--wait", *args))
+
+    def test_implement_uses_owner_brief_at_pinned_base_and_is_idempotent(self):
+        plan = self.prepare("READY\n独立 agy 编写的任务书")
+        self.git("-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Advance")
+        command = ("implement", plan["id"], "--wait")
+        implementation = json.loads(self.cli(*command))
+        self.assertEqual(implementation["base_commit"], plan["base_commit"])
+        self.assertEqual(implementation["prepared_from"], plan["id"])
+        self.assertEqual((pathlib.Path(implementation["run_dir"]) / "task.md").read_text(),
+                         "独立 agy 编写的任务书")
+        self.assertEqual(json.loads(self.cli(*command))["id"], implementation["id"])
+        self.assertEqual(len(json.loads(self.cli("list"))), 2)
+
+    def test_end_to_end_rules_reach_requirement_owner_and_codex(self):
+        plan = self.prepare("READY\n按真实入口跑主链路")
+        implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
+        owner_request = json.loads((pathlib.Path(plan["run_dir"]) / "request.md").read_text())
+        owner_prompt = owner_request["message"]["content"][0]["text"]
+        executor_prompt = (pathlib.Path(implementation["run_dir"]) / "request.md").read_text()
+        for prompt in (owner_prompt, executor_prompt):
+            self.assertIn("## 端到端验收", prompt)
+            self.assertIn("## PR 正文验收", prompt)
+            self.assertIn("--body-file", prompt)
+            self.assertIn("读回", prompt)
+            self.assertIn("隔离环境", prompt)
+            self.assertIn("真实服务", prompt)
+            self.assertIn("fallback", prompt)
+            self.assertIn("待验收", prompt)
+        self.assertEqual((pathlib.Path(implementation["run_dir"]) / "task.md").read_text(),
+                         "按真实入口跑主链路")
+
+    def test_implement_rejects_plan_with_pending_decision(self):
+        plan = self.prepare("NEEDS_INPUT\n需确定验收边界")
+        run = self.invoke("implement", plan["id"])
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("NEEDS_INPUT", run.stderr)
+        self.assertEqual(len(json.loads(self.cli("list"))), 1)
+
+    def fake_plan_reviewer(self, opinion):
+        self.fake("claude", f"""
+            import json, sys
+            assert sys.argv[sys.argv.index("--tools") + 1] == ""
+            assert "测试任务" in sys.stdin.read()
+            print(json.dumps([{{"type": "system"}}, {{"type": "result", "result": {opinion!r},
+                              "session_id": "fixture-reviewer"}}]))
+        """)
+
+    def test_complex_requirement_needs_bound_second_opinion(self):
+        plan = self.prepare("READY\n初稿", "--review-required")
+        self.assertEqual(plan["handoff_status"], "NEEDS_REVIEW")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        self.fake_plan_reviewer("AGREE\n并发与验收范围已核对")
+        review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task), "--wait"))
+        self.assertEqual(review["host"], "local")
+        self.assertEqual(review["review_round"], plan["round"])
+        revised = self.resume(plan["id"], "补充要求：根据独立意见收敛", "--consultation", review["id"], "--wait")
+        self.assertEqual(revised["session_id"], plan["session_id"])
+        self.assertEqual(revised["handoff_status"], "READY")
+        prompt = json.loads((pathlib.Path(revised["run_dir"]) / "round-2/request.md").read_text())
+        self.assertIn("并发与验收范围已核对", prompt["message"]["content"][0]["text"])
+        implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(implementation["prepared_round"], 2)
+
+    def test_plan_review_reports_expired_claude_login(self):
+        plan = self.prepare("NEEDS_REVIEW\n跨仓草案")
+        self.fake("claude", """
+            import json, sys
+            sys.stdin.read()
+            print(json.dumps([{"type": "system"}, {"type": "result", "is_error": True, "result":
+                "Failed to authenticate: this login reached its time limit and cannot be renewed."}]))
+            sys.exit(1)
+        """)
+        run = self.invoke("plan-review", plan["id"], "-f", str(self.task), "--wait")
+        self.assertNotEqual(run.returncode, 0)
+        review = json.loads(run.stdout)
+        self.assertEqual(review["status"], "failed")
+        self.assertIn("登录已过期", review.get("error", ""))
+
+    def test_blocking_or_stale_review_cannot_unlock_code(self):
+        plan = self.prepare("NEEDS_REVIEW\n跨仓方案")
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n缺少存量回退方案")
+        review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task), "--wait"))
+        revised = self.resume(plan["id"], "补充要求：补齐回退", "--consultation", review["id"], "--wait")
+        self.assertEqual(revised["handoff_status"], "NEEDS_REVIEW")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        stale = self.invoke("resume", plan["id"], "-f", str(self.task), "--consultation", review["id"])
+        self.assertNotEqual(stale.returncode, 0)
+        self.assertIn("当前方案轮次", stale.stderr)
+
+    def test_existing_requirement_can_use_codex_as_read_only_second_opinion(self):
+        plan = self.prepare("READY\n原本的局部方案")
+        expanded = self.resume(plan["id"], "补充要求：拓展到另一个服务", "--review-required", "--wait")
+        self.assertEqual(expanded["session_id"], plan["session_id"])
+        self.assertEqual(expanded["handoff_status"], "NEEDS_REVIEW")
+        self.fake("codex", """
+            import pathlib, sys
+            assert sys.argv[sys.argv.index("-s") + 1] == "read-only"
+            assert "独立方案评议人" in sys.stdin.read()
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("AGREE\\n备选审查意见")
+        """)
+        review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task),
+                                    "--reviewer", "codex", "--wait"))
+        self.assertEqual(review["backend"], "codex")
+        self.assertEqual(review["base_commit"], plan["base_commit"])
+        self.assertTrue(review["read_only"])
+        self.assertIn("备选审查意见", self.cli("result", review["id"]))
+
+    def test_followup_reuses_owner_and_codex_sessions(self):
+        plan = self.prepare("READY\n首轮任务书")
+        first = json.loads(self.cli("implement", plan["id"], "--wait"))
+        followup = self.resume(plan["id"], "补充要求", "--wait")
+        final = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(followup["id"], plan["id"])
+        self.assertEqual(followup["session_id"], plan["session_id"])
+        self.assertEqual(followup["round"], 2)
+        self.assertEqual(final["id"], first["id"])
+        self.assertEqual(final["session_id"], first["session_id"])
+        self.assertEqual(final["round"], 2)
+        self.assertEqual(final["prepared_round"], 2)
+        self.assertIn("补充后的任务书", pathlib.Path(final["result"]).read_text())
+
+    def test_controller_blocks_direct_implementation(self):
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        run = self.invoke("start", "不能绕过需求", "-f", str(self.task))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("prepare", run.stderr)
+        self.assertEqual(json.loads(self.cli("list")), [])
+        self.assertNotEqual(self.invoke("start", "绕过需求", "-f", str(self.task),
+                                        "--read-only").returncode, 0)
+
+    def test_pending_followup_survives_new_controller_and_reuses_owner(self):
+        plan = self.prepare("READY\n首轮任务书")
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        running = json.loads(self.cli("resume", plan["id"], "--text", "补充要求：模拟后台处理"))
+        self.assertEqual(running["round"], 2)
+        self.cli("defer", plan["id"], "--text", "补充要求：新增验收条件")
+        self.cli("defer", plan["id"], "--text", "再补充：兼容存量")
+        lookup = json.loads(self.cli("list", "--query", "兼容存量"))
+        self.assertEqual(lookup[0]["id"], plan["id"])
+        self.assertEqual(lookup[0]["pending"], 2)
+        self.cli("wait", plan["id"])
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        revised = json.loads(self.cli("resume", plan["id"], "--pending", "--wait"))
+        self.assertEqual(revised["session_id"], plan["session_id"])
+        self.assertEqual(revised["round"], 3)
+        self.assertEqual(json.loads(self.cli("pending", plan["id"])), [])
+        request = pathlib.Path(revised["result"]).with_name("task.md").read_text()
+        self.assertIn("新增验收条件\n\n再补充：兼容存量", request)
+        self.assertEqual(json.loads(self.cli("list", "--query", "兼容存量"))[0]["id"], plan["id"])
+        implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(implementation["prepared_from"], plan["id"])
+
+    def test_controller_hook_reinforces_role_and_blocks_business_tools(self):
+        import controller_hook
+        from unittest.mock import patch
+        plan = self.prepare("READY\n首轮任务书")
+        with patch.object(controller_hook, "STATE", self.state):
+            for number in (0, 1, 20):
+                output = controller_hook.reminder({"invocationNum": number})
+                message = output["injectSteps"][0]["systemMessage"]["systemMessage"]
+                self.assertIn("只接件", message)
+                if number == 0:
+                    self.assertIn(plan["id"], message)
+        def gate(name, **args):
+            return controller_hook.gate({"toolCall": {"name": name, "args": args}})
+        for command in ("ssh dev 'ls'", "git diff", "codex exec test",
+                        "dev-agents start x", "dev-agents list && ls",
+                        "bash -c 'dev-agents list'"):
+            self.assertEqual(gate("run_command", CommandLine=command)["decision"], "deny")
+        for name in ("write_to_file", "replace_file_content", "browser_subagent", "grep_search"):
+            self.assertEqual(gate(name)["decision"], "deny")
+        self.assertEqual(gate("view_file", AbsolutePath=str(self.repo / "test.py"))["decision"], "deny")
+        safe = gate("run_command", CommandLine="dev-agents prepare '新需求' --text '$(id); 文本'")
+        self.assertEqual(safe["decision"], "allow")
+        import shlex
+        self.assertEqual(shlex.split(safe["overwrite"]["CommandLine"])[-1], "$(id); 文本")
+        self.assertEqual(gate("command_status")["decision"], "allow")
+
+    def test_analysis_only_requires_new_authorization_in_same_owner_session(self):
+        plan = self.prepare("READY\n模型误把分析当成实施", "--analysis-only")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        approved = self.resume(plan["id"], "补充要求并授权实施", "--intent", "implementation", "--wait")
+        self.assertEqual(approved["session_id"], plan["session_id"])
+        self.assertEqual(approved["handoff_status"], "READY")
+        implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(implementation["prepared_round"], 2)
+
+    def test_claude_consultation_uses_local_cli_by_default(self):
+        self.fake_plan_reviewer("咨询结果")
+        self.fake("ssh", "raise AssertionError('默认咨询应直接启动本机 Claude')\n")
+        state = json.loads(self.cli("ask-claude", "咨询", "-f", str(self.task), "--wait"))
+        self.assertEqual(state["host"], "local")
+        self.assertIn("咨询结果", self.cli("result", state["id"]))
+
+    def test_claude_sends_prompt_via_stdin_when_remote_is_selected(self):
+        self.fake("ssh", """
+            import json, sys
+            assert "relay-node" in sys.argv
+            assert "review-node" in sys.argv[-1]
+            assert "/bin/bash" in sys.argv[-1]
+            assert "--tools" in sys.argv[-1]
+            assert "测试任务" not in sys.argv[-1]
+            assert "测试任务" in sys.stdin.read()
+            print(json.dumps({"result":"咨询结果","session_id":"fixture-claude","is_error":False}))
+        """)
+        job = json.loads(self.cli("ask-claude", "咨询", "-f", str(self.task), "--host", "review-node"))["id"]
+        state = self.wait_for(job, {"done"})
+        self.assertEqual(state["host"], "review-node")
+        self.assertEqual(state["session_id"], "fixture-claude")
+        self.assertIn("咨询结果", self.cli("result", job))
+
+    def test_gemini_launcher_passes_the_local_dispatcher_path(self):
+        self.fake("agy", """
+            import os, pathlib, sys
+            assert os.environ["DEV_AGENTS_CONTROLLER"] == "1"
+            settings = pathlib.Path(os.environ["DEV_AGENTS_CONFIG_DIR"]) / "settings.json"
+            import json
+            assert pathlib.Path.cwd() == pathlib.Path(json.loads(settings.read_text())["workspace"])
+            assert sys.argv[sys.argv.index("--model") + 1] == "gemini-4-neon-medium"
+            assert "--prompt-interactive" in sys.argv
+            assert "dev-agents" in sys.argv[-1]
+            assert "## 端到端验收" in sys.argv[-1]
+            assert "## PR 正文验收" in sys.argv[-1]
+            print("Gemini fixture launched")
+        """)
+        self.assertIn("Gemini fixture launched", self.cli())
+
+    def test_installer_preserves_workspace_rules_and_other_hooks(self):
+        home = self.root / "home"
+        home.mkdir()
+        index = self.workspace / "GEMINI.md"
+        index.write_text("已有项目索引")
+        hooks = self.workspace / ".agents/hooks.json"
+        hooks.write_text(json.dumps({"existing": {"enabled": True}}))
+        env = dict(self.env, HOME=str(home))
+        installer = SCRIPT.with_name("install.py")
+        subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
+        self.assertEqual(index.read_text(), "已有项目索引")
+        installed = home / ".local/bin/dev-agents"
+        self.assertEqual(installed.resolve(), SCRIPT.resolve())
+        merged = json.loads(hooks.read_text())
+        self.assertTrue(merged["existing"]["enabled"])
+        self.assertIn("PreToolUse", merged["dev-agents-controller"])
+        subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

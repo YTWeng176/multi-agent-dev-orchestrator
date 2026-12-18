@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+.venv/
+.pytest_cache/
+settings.json
+.agents/
+state/
+worktrees/
+jobs/
+.env
+.env.*

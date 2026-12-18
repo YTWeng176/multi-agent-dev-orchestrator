@@ -1,0 +1,97 @@
+# dev-agents
+
+用一个 agy 总管管理多个开发项目，让独立 agy 负责需求，Claude 参与方案评议，Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy Hook 和 Markdown 规则组成，任务记录保存在本机。
+
+## 工作流程
+
+```mermaid
+flowchart TD
+    A["用户 / 总管 agy"] --> B["独立需求 agy"]
+    B --> C{"复杂方案？"}
+    C -->|是| D["Claude / 只读 Codex 评议"]
+    D --> B
+    C -->|方案就绪且已授权| E["Codex 独立 worktree"]
+    E --> F["实际验收与 PR"]
+    F --> A
+    A -->|追加同一需求| B
+    A -.-> G["本地任务记录 / 会话 ID"]
+    B -.-> G
+    E -.-> G
+```
+
+- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与 `PreInvocation` Hook 恢复角色；`PreToolUse` Hook 约束总管的工具操作。
+- 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
+- 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，取得同意后再派实施。
+- 每个开发任务以明确 Git 提交为基线，通过独立 worktree 隔离。默认可同时运行 20 个任务，名额在本机共享。
+
+## 安装
+
+需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 可选，用于独立方案评议。如需要远程 Claude，还需要 SSH 访问对应主机。
+
+```bash
+git clone https://github.com/YTWeng176/dev-agents.git
+cd dev-agents
+python3 install.py
+~/.local/bin/dev-agents doctor
+~/.local/bin/dev-agents
+```
+
+安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 后重新打开总管即可。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
+
+首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
+
+> 示例项目查清分页上限，另一个项目修复附件上传失败，两件独立推进。第二件修复完成后跑真实链路验证。
+
+## 常用命令
+
+总管通常自动执行这些命令，用户也可以在普通终端调用。
+
+| 命令 | 用途 |
+| --- | --- |
+| `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立 agy 承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
+| `dev-agents plan-review <需求ID> -f plan.md --wait` | 请本机 Claude 独立评议；可用 `--reviewer codex`。 |
+| `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。方案评议回执可使用 `--consultation <评议任务ID>`。 |
+| `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
+| `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
+| `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给 Codex，续接时复用原 Codex 会话和 worktree。 |
+| `dev-agents list --query <关键词>` | 在历史任务、任务书和结果中找到原负责人。 |
+| `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
+| `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
+| `dev-agents rules` / `dev-agents doctor` | 读取当前规则、检查 CLI 和状态目录。 |
+
+任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
+
+## 配置
+
+将 [settings.example.json](settings.example.json) 复制到 `~/.local/share/dev-agents/settings.json`，按需要调整工作台位置、模型、并发和分支前缀。默认分支为 `dev-agents/agent-<ID>`，需求的开发基线可以明确传入 `--base`。
+
+如已配置远程 SSH 主机，可在 settings.json 增加：
+
+```json
+{
+  "claude_hosts": {
+    "review-server": {
+      "host": "review-server",
+      "shell": "/bin/bash"
+    }
+  }
+}
+```
+
+然后用 `dev-agents ask-claude "咨询" --text "问题" --host review-server --wait`。需要通过跳板机执行 SSH 时，在对应主机配置中加入 `jump_host`。默认咨询和方案评议均使用本机 Claude。
+
+任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。项目索引由工作台单独保留。
+
+命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
+
+## 开发与测试
+
+```bash
+python3 -m unittest -q test_dev_agents
+```
+
+测试使用临时 Git 仓库、独立状态目录以及模拟的 Agent CLI，覆盖 worktree 隔离、后台任务、原会话续接、交叉讨论门禁、待补充队列和 Hook 工具约束。修改 CLI 或 Hook 后请重新运行测试。
+
+协作思路参考 Lucas 的 [tiny-agent-team](https://github.com/qinshimeng18/tiny-agent-team)。dev-agents 进一步实现了专职总管、需求与实施会话关联以及持久化派活状态。
+
+[MIT 许可证](LICENSE)。
