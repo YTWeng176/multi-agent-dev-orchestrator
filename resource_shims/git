@@ -1,0 +1,20 @@
+#!/bin/sh
+# Avoid starting Python for ordinary Git operations.
+is_archive() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            -C|-c|--git-dir|--work-tree|--namespace)
+                [ "$#" -ge 2 ] || return 1
+                shift 2 ;;
+            -*) shift ;;
+            archive) return 0 ;;
+            *) return 1 ;;
+        esac
+    done
+    return 1
+}
+real_git=${DEV_AGENTS_REAL_GIT:-/usr/bin/git}
+if [ -n "$DEV_AGENTS_RESOURCE_ROOT" ] && is_archive "$@"; then
+    exec "$DEV_AGENTS_RESOURCE_PYTHON" "$DEV_AGENTS_RESOURCE_RUNNER" "$real_git" "$@"
+fi
+exec "$real_git" "$@"

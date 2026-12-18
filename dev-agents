@@ -18,7 +18,12 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from dev_agents_config import (
     ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_HOSTS, CODEX_IMPLEMENTATION_SANDBOX, CONTROLLER_MODEL, DISPATCHER,
-    LEGACY_CLAUDE_HOSTS, PARALLEL_JOBS, STATE_DIR, WORKSPACE, rule_text,
+    LEGACY_CLAUDE_HOSTS, PARALLEL_JOBS, SETTINGS, STATE_DIR, WORKSPACE, rule_text,
+)
+
+from resource_gate import (
+    OWNER, capacity as resource_capacity, environment as resource_environment, execute as run_heavy,
+    limits as resource_limits, snapshot as resource_snapshot,
 )
 
 SCRIPT = Path(__file__).resolve()
@@ -658,8 +663,10 @@ def run_child(job, state, argv, worktree):
             (job / "stderr.log").open("wb") as errors, \
             (log.open("rb") if is_agy else nullcontext()) as agy_events:
         agy_details = {}
+        env = resource_environment(ROOT, SETTINGS)
+        env.pop(OWNER, None)
         with subprocess.Popen(argv, cwd=worktree, stdin=task, stdout=events, stderr=errors,
-                              start_new_session=True) as proc:
+                              start_new_session=True, env=env) as proc:
             while True:
                 exit_code = proc.poll()
                 if agy_events is not None:
@@ -866,6 +873,8 @@ def main():
                        ("wait", "等待已有任务的当前轮次结束")):
         item = sub.add_parser(name, help=desc)
         item.add_argument("id")
+    heavy = sub.add_parser("run-heavy", help="将自定义本地重型命令加入共享资源队列")
+    heavy.add_argument("argv", nargs=argparse.REMAINDER, help="-- 后填写命令及参数")
     sub.add_parser("doctor", help="检查本机 CLI 与保存位置")
     sub.add_parser("rules", help="读取当前总管角色和验收规则")
     internal = sub.add_parser("_worker")
@@ -914,9 +923,16 @@ def main():
                 with path.open(encoding="utf-8", errors="replace") as stream:
                     for line in deque(stream, maxlen=min(args.lines, 100)):
                         print(line.rstrip()[:2000])
+    elif args.command == "run-heavy":
+        command = args.argv[1:] if args.argv and args.argv[0] == "--" else args.argv
+        run_heavy(command, resource_environment(ROOT, SETTINGS))
     elif args.command == "doctor":
+        limits = resource_limits(SETTINGS)
+        resources = resource_snapshot(ROOT)
         show({"agy": binary("agy"), "codex": binary("codex"), "git": binary("git"), "ssh": binary("ssh"),
-              "state_dir": str(ROOT), "parallel_jobs": PARALLEL_JOBS})
+              "state_dir": str(ROOT), "parallel_jobs": PARALLEL_JOBS,
+              "resource_limits": limits, "resources": resources,
+              "current_heavy_limit": resource_capacity(limits, resources) if limits["enabled"] else None})
     elif args.command == "rules":
         print(controller_rules())
     else:

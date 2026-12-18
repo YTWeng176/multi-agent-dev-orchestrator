@@ -1,11 +1,15 @@
 import json
 import os
 import pathlib
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+from resource_gate import capacity, environment, limits
 
 SCRIPT = pathlib.Path(__file__).with_name("dev-agents")
 GIT = "/usr/bin/git"
@@ -189,6 +193,112 @@ class DevAgentsTest(unittest.TestCase):
         self.wait_for(running[0], {"cancelled"})
         self.wait_for(next_job, {"done"})
         self.assertEqual(json.loads(self.cli("status", running[1]))["status"], "running")
+
+    def test_heavy_capacity_reacts_to_memory_and_disk_pressure(self):
+        config = limits({})
+        resources = {"memory_gib": 8, "disk_gib": 25, "normal_pressure": True, "critical_pressure": False}
+        self.assertEqual(capacity(config, resources), 2)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": 5}), 1)
+        self.assertEqual(capacity(config, {**resources, "normal_pressure": False}), 1)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": None}), 1)
+        self.assertEqual(capacity(config, {**resources, "disk_gib": 10}), 1)
+        self.assertEqual(capacity(config, {**resources, "disk_gib": 4}), 0)
+        self.assertEqual(capacity(config, {**resources, "memory_gib": 1}), 0)
+        self.assertEqual(capacity(config, {**resources, "critical_pressure": True}), 0)
+
+    def test_heavy_command_preserves_exit_status_and_nested_execution(self):
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        command = [sys.executable, str(SCRIPT), "run-heavy", "--", "/bin/sh", "-c", "exit 7"]
+        first = self.invoke("run-heavy", "--", *command)
+        self.assertEqual(first.returncode, 7, first.stderr)
+        self.assertEqual(self.invoke("run-heavy", "--", "/usr/bin/true").returncode, 0)
+
+    def test_git_archive_waits_and_cancellation_releases_resource(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        marker = self.root / "admitted"
+        holder = subprocess.Popen([sys.executable, str(SCRIPT.with_name("resource_gate.py")),
+                                   sys.executable, "-c", f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(60)"],
+                                  env=env, cwd=self.repo, start_new_session=True)
+        archive = None
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not marker.exists():
+                time.sleep(0.05)
+            self.assertTrue(marker.exists())
+            plain = subprocess.run(["git", "--version"], env=env, cwd=self.repo, capture_output=True, timeout=5)
+            self.assertEqual(plain.returncode, 0)
+            archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
+                                       cwd=self.repo, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       start_new_session=True)
+            time.sleep(0.3)
+            self.assertIsNone(archive.poll())
+            os.killpg(holder.pid, signal.SIGTERM)
+            holder.wait(timeout=5)
+            output, errors = archive.communicate(timeout=15)
+            self.assertEqual(archive.returncode, 0, errors)
+            self.assertIn("等待资源名额".encode(), errors)
+            self.assertTrue(output)
+        finally:
+            for proc in (holder, archive):
+                if proc is not None and proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证本地 CLI 入口")
+    def test_heavy_node_commands_queue_without_blocking_light_agents(self):
+        node = shutil.which("node")
+        settings = json.loads((self.config / "settings.json").read_text())
+        settings["resource_limits"] = {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}
+        (self.config / "settings.json").write_text(json.dumps(settings))
+        compiler = self.root / "typescript/bin/tsc"
+        compiler.parent.mkdir(parents=True)
+        log = self.root / "resource-events.txt"
+        release = self.root / "release"
+        compiler.write_text(f"""
+            const fs = require('node:fs');
+            const label = process.argv[2];
+            if (!process.env.DEV_AGENTS_HEAVY_OWNER) process.exit(8);
+            fs.appendFileSync({json.dumps(str(log))}, `start ${{label}}\\n`);
+            const timer = setInterval(() => {{
+              if (label !== 'first' || fs.existsSync({json.dumps(str(release))})) {{
+                fs.appendFileSync({json.dumps(str(log))}, `end ${{label}}\\n`);
+                clearInterval(timer);
+              }}
+            }}, 50);
+        """)
+        light_code = f'require("node:fs").appendFileSync({json.dumps(str(log))}, {json.dumps("light" + chr(10))})'
+        self.fake("codex", f"""
+            import json, pathlib, subprocess, sys
+            label = sys.stdin.read().splitlines()[0]
+            if label == 'light':
+                subprocess.run([{node!r}, '-e', {light_code!r}], check=True)
+            else:
+                subprocess.run([{node!r}, {str(compiler)!r}, label], check=True)
+            pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text(label)
+            print(json.dumps({{"type":"thread.started","thread_id":"fixture-thread"}}))
+        """)
+        first = self.start("first", "first")["id"]
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not log.exists():
+            time.sleep(0.05)
+        self.assertEqual(log.read_text().splitlines(), ["start first"])
+        second = self.start("second", "second")["id"]
+        second_state = self.wait_for(second, {"running"})
+        stderr = pathlib.Path(second_state["run_dir"]) / "stderr.log"
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and (not stderr.exists() or "等待资源名额" not in stderr.read_text()):
+            time.sleep(0.05)
+        self.assertIn("等待资源名额", stderr.read_text())
+        light = self.start("light", "light")["id"]
+        self.assertEqual(self.wait_for(light, {"done", "failed"})["status"], "done")
+        self.assertEqual(log.read_text().splitlines(), ["start first", "light"])
+        release.touch()
+        self.wait_for(first, {"done"})
+        self.wait_for(second, {"done"})
+        self.assertEqual(log.read_text().splitlines(), ["start first", "light", "end first", "start second", "end second"])
 
     def test_start_wait_returns_completed_result_and_keeps_existing_worktree(self):
         final = self.start("跟踪到结束", "实际产物", "--wait")

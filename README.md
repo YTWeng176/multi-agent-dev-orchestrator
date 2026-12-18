@@ -66,6 +66,20 @@ python3 install.py
 
 将 [settings.example.json](settings.example.json) 复制到 `~/.local/share/dev-agents/settings.json`，按需要调整工作台位置、模型、并发和分支前缀。默认分支为 `dev-agents/agent-<ID>`，需求的开发基线可以明确传入 `--base`。
 
+### 本机资源调度
+
+Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。Git archive、tar、zip 的 PATH 入口也纳入调度。轻量命令照常执行，无需修改业务仓库脚本。
+
+默认重型任务上限为 2。系统压力正常且估算可用内存不少于 7 GiB、磁盘不少于 15 GiB 时允许 2 个任务，否则最多 1 个。内存低于 3 GiB、磁盘低于 8 GiB 或系统报告严重内存压力时，暂缓启动新重型任务。正在运行的命令继续执行，资源不足时等待并定期在 stderr 打印原因，释放名额后自动继续。同一个重型命令启动的子进程复用该名额，避免 npm 脚本内部再次排队。`dev-agents doctor` 可查看配置、资源快照和当前允许的并发数。
+
+锁保存在当前 `DEV_AGENTS_STATE_DIR` 的 `resources` 目录中，由系统进程锁自动释放。同一安装下的多个工作区和 Agent 共用名额。自定义重型 Python、编译器或打包命令可显式接入：
+
+```bash
+dev-agents run-heavy -- python3 package.py
+```
+
+资源调度负责已识别的本地命令及显式接入的命令。直接使用绝对路径绕开 PATH 的原生工具、非 Node 工具链及已在运行的旧 Agent 需要在下一次任务启动/续接时使用上述入口。持续运行的开发服务器和 watch 命令不主动排入有限任务队列。编译器的增量缓存由业务项目管理，调度器不改变编译参数。配置可通过 `resource_limits` 覆盖，参见示例；设置 `enabled: false` 可关闭此功能。
+
 如已配置远程 SSH 主机，可在 settings.json 增加：
 
 ```json

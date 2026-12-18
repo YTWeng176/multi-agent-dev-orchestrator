@@ -3,6 +3,14 @@
   "controller_model": "gemini-4-neon-medium",
   "analysis_model": "gemini-4-neon-high",
   "parallel_jobs": 20,
+  "resource_limits": {
+    "enabled": true,
+    "max_heavy_jobs": 2,
+    "min_memory_gib": 3,
+    "min_disk_gib": 8,
+    "dual_memory_gib": 7,
+    "dual_disk_gib": 15
+  },
   "codex_implementation_sandbox": "danger-full-access",
   "branch_prefix": "dev-agents/",
   "claude_hosts": {}
