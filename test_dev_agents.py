@@ -975,6 +975,53 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(resumed["branch"], first["branch"])
         self.assertNotIn("delivery_closed", resumed)
 
+    def test_historical_merged_snapshot_preserves_ignored_data_losslessly(self):
+        import runpy
+        module = runpy.run_path(str(SCRIPT), run_name="storage_archive_fixture")
+        storage = module["storage"]
+        first = self.start("历史实施", "已经交付", "--wait")
+        job, worktree = pathlib.Path(first["run_dir"]), pathlib.Path(first["worktree"])
+        subprocess.run([GIT, "-C", str(worktree), "add", "worker.txt"], check=True)
+        subprocess.run([GIT, "-C", str(worktree), "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                       check=True, capture_output=True)
+        head = module["git"](worktree, "rev-parse", "HEAD")
+        tree = module["git"](worktree, "rev-parse", "HEAD^{tree}")
+        merged = module["git"](worktree, "commit-tree", tree, "-p", head, "-m", "reviewed")
+        info = {"state": "MERGED", "mergedAt": "2026-01-01T00:00:00Z", "headRefName": first["branch"],
+                "headRefOid": merged, "url": "https://github.com/example/project/pull/3"}
+        (self.repo / ".git/info/exclude").write_text(".artifacts/\nlogs/\n*.pyc\n*.sqlite3\n")
+        ignored = {".artifacts/验收记录.txt": "证据", "logs/run.log": "日志", "test.sqlite3": "测试数据",
+                   "__pycache__/example.pyc": "缓存"}
+        for relative, contents in ignored.items():
+            target = worktree / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents)
+        (worktree / "logs/link").symlink_to("../.artifacts/验收记录.txt")
+        (worktree / "untracked.txt").write_text("用户未提交文件")
+        with self.assertRaisesRegex(ValueError, "未跟踪"):
+            storage.archive_details(self.state, first, module["git"], module["check_worktree"], info)
+        (worktree / "untracked.txt").unlink()
+        nested = worktree / ".artifacts/candidate/.git"
+        nested.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "嵌套 Git"):
+            storage.archive_details(self.state, first, module["git"], module["check_worktree"], info)
+        nested.rmdir()
+        nested.parent.rmdir()
+        details = storage.archive_details(self.state, first, module["git"], module["check_worktree"], info)
+        archive = storage.archive_worktree(job, first, details, module["git"], module["write_state"])
+        self.assertEqual(archive["merged_pr"]["merged_head"], merged)
+        self.assertFalse(worktree.exists())
+        for relative, contents in ignored.items():
+            self.assertEqual((job / "archived-ignored" / relative).read_text(), contents)
+        resumed = self.resume(first["id"], "继续历史会话", "--wait")
+        self.assertEqual(resumed["session_id"], first["session_id"])
+        self.assertEqual(resumed["worktree"], first["worktree"])
+        self.assertNotIn("delivery_closed", resumed)
+        for relative, contents in ignored.items():
+            self.assertEqual((worktree / relative).read_text(), contents)
+        self.assertTrue((worktree / "logs/link").is_symlink())
+        self.assertFalse((job / "archived-ignored").exists())
+
     def test_notification_retention_preserves_unread_and_prevents_replay(self):
         import controller_notifications as notifications
         from datetime import datetime, timedelta, timezone
