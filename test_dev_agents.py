@@ -247,6 +247,145 @@ class DevAgentsTest(unittest.TestCase):
                     os.killpg(proc.pid, signal.SIGKILL)
                     proc.wait(timeout=5)
 
+    def test_streaming_archive_pipeline_completes_with_one_slot(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        # A payload larger than a pipe buffer prevents a false pass from a tiny archive.
+        source = self.repo / "large.bin"
+        source.write_bytes(os.urandom(1024 * 1024))
+        self.git("add", "large.bin")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "Archive input")
+        for pipeline in ("tar -cf - large.bin | tar -xf - -C out",
+                         "git archive HEAD | tar --extract --file=- -C out"):
+            with self.subTest(pipeline=pipeline):
+                output = self.repo / "out"
+                output.mkdir(exist_ok=True)
+                proc = subprocess.Popen(["/bin/sh", "-c", pipeline], cwd=self.repo, env=env,
+                                        stderr=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                try:
+                    _, errors = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, 0, errors)
+                    self.assertEqual((output / source.name).read_bytes(), source.read_bytes())
+                finally:
+                    if proc.poll() is None:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.communicate(timeout=5)
+                (output / source.name).unlink()
+
+    @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证原 PID 的取消")
+    def test_node_pid_cancellation_during_admission_and_execution(self):
+        node = shutil.which("node")
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        env = environment(self.state, settings, self.env)
+        compiler = self.root / "typescript/bin/tsc"
+        compiler.parent.mkdir(parents=True)
+        started = self.root / "started"
+        late = self.root / "late"
+        compiler.write_text(f"""
+            const fs = require('node:fs');
+            fs.writeFileSync({json.dumps(str(started))}, String(process.pid));
+            setTimeout(() => fs.writeFileSync({json.dumps(str(late))}, 'unexpected'), 2500);
+        """)
+        runner = str(SCRIPT.with_name("resource_gate.py"))
+        occupied = self.root / "occupied"
+        holder = subprocess.Popen([sys.executable, runner, sys.executable, "-c",
+                                   f"import pathlib,time; pathlib.Path({str(occupied)!r}).touch(); time.sleep(30)"],
+                                  cwd=self.repo, env=env, start_new_session=True)
+        processes = [holder]
+        try:
+            deadline = time.monotonic() + 10
+            while not occupied.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(occupied.exists())
+            waiting_log = self.root / "waiting.log"
+            with waiting_log.open("w") as errors:
+                waiting = subprocess.Popen([node, str(compiler)], cwd=self.repo, env=env,
+                                           stderr=errors, start_new_session=True)
+                processes.append(waiting)
+                deadline = time.monotonic() + 10
+                while "等待资源名额" not in waiting_log.read_text() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertIn("等待资源名额", waiting_log.read_text())
+                waiting.kill()  # The tool may kill only the original Node PID.
+                waiting.wait(timeout=5)
+                holder.kill()
+                holder.wait(timeout=5)
+                time.sleep(1.2)
+                self.assertFalse(started.exists(), "等待中的已取消命令迟到执行")
+                running = subprocess.Popen([node, str(compiler)], cwd=self.repo, env=env,
+                                           start_new_session=True)
+                processes.append(running)
+                deadline = time.monotonic() + 10
+                while (not started.exists() or not started.stat().st_size) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(started.read_text(), str(running.pid))
+                running.kill()
+                running.wait(timeout=5)
+                # A new process can take the same slot immediately after cancellation.
+                next_run = subprocess.run([sys.executable, runner, "/usr/bin/true"], cwd=self.repo,
+                                          env=env, timeout=5)
+                self.assertEqual(next_run.returncode, 0)
+                time.sleep(2.6)
+                self.assertFalse(late.exists(), "执行中的已取消命令仍有迟到副作用")
+        finally:
+            for proc in processes:
+                # Also clean any descendant left by a failing implementation.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                if proc.poll() is None:
+                    proc.wait(timeout=5)
+
+    @unittest.skipUnless(shutil.which("npm") and shutil.which("node"), "需要真实 npm/Node")
+    def test_package_manager_prefix_and_filter_are_not_mistaken_for_script(self):
+        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
+        web = self.repo / "web"
+        web.mkdir()
+        script = 'node -p "Boolean(process.env.DEV_AGENTS_HEAVY_OWNER)"'
+        (web / "package.json").write_text(json.dumps({"name": "frontend", "scripts": {"build": script, "test:watch": script}}))
+        node = shutil.which("node")
+        npm = shutil.which("npm")
+        base = dict(self.env, PATH=str(pathlib.Path(node).parent) + os.pathsep + self.env["PATH"])
+        env = environment(self.state, settings, base)
+        for args in ([npm, "--prefix", "web", "run", "build"], [npm, "--prefix=web", "run", "build"],
+                     [npm, "--prefix", "web", "run", "--silent", "build"]):
+            result = subprocess.run(args, cwd=self.repo, env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+        watch = subprocess.run([npm, "--prefix", "web", "run", "test:watch"], cwd=self.repo,
+                               env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(watch.returncode, 0, watch.stderr)
+        self.assertEqual(watch.stdout.strip().splitlines()[-1], "false")
+        pnpm = shutil.which("pnpm")
+        if pnpm:
+            (self.repo / "pnpm-workspace.yaml").write_text("packages:\n  - web\n")
+            result = subprocess.run([pnpm, "--filter", "frontend", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+        else:
+            # The actual Node preload still exercises parsing of pnpm's option shape.
+            entry = self.root / "pnpm.cjs"
+            entry.write_text('console.log(Boolean(process.env.DEV_AGENTS_HEAVY_OWNER));')
+            result = subprocess.run([node, str(entry), "--filter", "frontend", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "true")
+        yarn = shutil.which("yarn")
+        if yarn:
+            result = subprocess.run([yarn, "--cwd", str(web), "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip().splitlines()[-1], "true")
+        else:
+            entry = self.root / "yarn.js"
+            entry.write_text('console.log(Boolean(process.env.DEV_AGENTS_HEAVY_OWNER));')
+            result = subprocess.run([node, str(entry), "--cwd", "web", "run", "build"], cwd=self.repo,
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "true")
+
     @unittest.skipUnless(shutil.which("node"), "需要 Node.js 验证本地 CLI 入口")
     def test_heavy_node_commands_queue_without_blocking_light_agents(self):
         node = shutil.which("node")
