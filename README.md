@@ -1,6 +1,6 @@
-# dev-agents
+# Multi-Agent Dev Orchestrator
 
-用一个 agy 总管管理多个开发项目，让独立 agy 负责需求，Claude 参与方案评议，Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy Hook 和 Markdown 规则组成，任务记录保存在本机。
+用一个 agy 总管管理多个开发项目，让独立 agy 负责需求，Claude 参与方案评议，Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
 
 ## 工作流程
 
@@ -29,8 +29,8 @@ flowchart TD
 需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 可选，用于独立方案评议。如需要远程 Claude，还需要 SSH 访问对应主机。
 
 ```bash
-git clone https://github.com/YTWeng176/dev-agents.git
-cd dev-agents
+git clone https://github.com/YTWeng176/multi-agent-dev-orchestrator.git
+cd multi-agent-dev-orchestrator
 python3 install.py
 ~/.local/bin/dev-agents doctor
 ~/.local/bin/dev-agents
@@ -92,6 +92,6 @@ python3 -m unittest -q test_dev_agents
 
 测试使用临时 Git 仓库、独立状态目录以及模拟的 Agent CLI，覆盖 worktree 隔离、后台任务、原会话续接、交叉讨论门禁、待补充队列和 Hook 工具约束。修改 CLI 或 Hook 后请重新运行测试。
 
-协作思路参考 Lucas 的 [tiny-agent-team](https://github.com/qinshimeng18/tiny-agent-team)。dev-agents 进一步实现了专职总管、需求与实施会话关联以及持久化派活状态。
+协作思路参考 Lucas 的 [tiny-agent-team](https://github.com/qinshimeng18/tiny-agent-team)。Multi-Agent Dev Orchestrator 进一步实现了专职总管、需求与实施会话关联以及持久化派活状态。
 
 [MIT 许可证](LICENSE)。
