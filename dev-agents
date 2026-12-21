@@ -583,7 +583,7 @@ def claude_owner_command(state, resume_session=None):
     worktree = Path(state["worktree"])
     argv = [binary("claude"), "-p", "--restricted", "--output-format", "json",
             "--model", CLAUDE_ANALYSIS_MODEL, "--effort", "high", "--permission-mode", "plan",
-            "--tools", "Read,Glob,Grep,Bash", "--strict-mcp-config", "--setting-sources", "",
+            "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--setting-sources", "",
             "--settings", '{"disableAllHooks":true}']
     if resume_session or state.get("round", 1) > 1:
         check_resume_worktree(state)
@@ -700,6 +700,8 @@ def run_child(job, state, argv, worktree, recovery_note=""):
             intent += "已收到当前草案的独立同意。逐项处理意见；仍有分歧或实质修改时再次返回 NEEDS_REVIEW。"
         elif state.get("review_required"):
             intent += "本需求须交叉讨论。给出草案或修订稿并返回 NEEDS_REVIEW，直到独立意见同意。"
+        if state["backend"] == "claude":
+            intent += "本轮只可读取固定工作区及明确加入的资料。若需要实时数据库、服务或其他运行证据，列出具体查证问题，由总管安排只读 agy 补证，再续接本需求。"
         implementation = state.get("implementation_worktree")
         if implementation:
             intent += f"已有 Codex 工作区 {implementation} 可只读核对本需求的最新代码和改动。"

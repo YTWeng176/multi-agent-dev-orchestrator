@@ -800,6 +800,7 @@ class DevAgentsTest(unittest.TestCase):
         self.fake("claude", """
             import json, pathlib, sys
             assert sys.argv[sys.argv.index("--permission-mode") + 1] == "plan"
+            assert sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
             assert "只读模式" in sys.stdin.read()
             if "--resume" in sys.argv:
                 assert sys.argv[sys.argv.index("--resume") + 1] == "fixture-claude-owner"
