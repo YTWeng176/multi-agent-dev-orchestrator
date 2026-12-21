@@ -34,6 +34,8 @@ REMINDER = (
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
     "真实验收与独立评审完成时用 delivery 原需求ID --pr <链接> --evidence <验收证据> 登记候选，合并后自动识别。"
     "对历史需求用 list --query 查找。"
+    "无工具的 Codex 实施和失败的本机 Claude 方案评议由调度器自动恢复，"
+    "用 status 查看 recovery 和当前 backend；原历史失败按原需求ID续接。"
     "用户要求查看报告、任务或验收文件时可直接用 code 打开已有文件，"
     "用 open 打开 GitHub PR 链接。"
 )
