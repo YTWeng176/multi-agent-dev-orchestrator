@@ -199,8 +199,51 @@ class DevAgentsTest(unittest.TestCase):
         self.assertIn("工具", state["error"])
         self.assertEqual(state["session_id"], "fixture-thread")
         self.assertIn("尚未执行", pathlib.Path(state["result"]).read_text())
+        self.assertEqual(state["recovery"]["attempt"], 3)
+        for attempt in (1, 2):
+            self.assertTrue((pathlib.Path(state["run_dir"]) / "attempts" / str(attempt) / "events.log").is_file())
         analysis = self.start("纯文本评议", "根据已有材料回答", "--read-only", "--wait")
         self.assertEqual(analysis["status"], "done")
+
+    def test_codex_automatic_recovery_resumes_after_empty_execution(self):
+        self.fake("codex", """
+            import json, pathlib, sys
+            prompt = sys.stdin.read()
+            output = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            if "resume" in sys.argv:
+                assert "fixture-thread" in sys.argv
+                assert "上一轮没有执行任何工具" in prompt
+                pathlib.Path("recovered.txt").write_text("已恢复")
+                print(json.dumps({"type":"item.completed","item":{"type":"command_execution","exit_code":0}}))
+                output.write_text("恢复完成")
+            else:
+                output.write_text("尚未执行")
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        job = self.start("自动恢复", "完成开发", "--wait")
+        self.assertEqual(job["status"], "done")
+        self.assertEqual(job["session_id"], "fixture-thread")
+        self.assertEqual(job["round"], 1)
+        self.assertEqual(job["recovery"]["attempt"], 2)
+        self.assertTrue((pathlib.Path(job["worktree"]) / "recovered.txt").is_file())
+        self.assertIn("尚未执行", (pathlib.Path(job["run_dir"]) / "attempts/1/result.md").read_text())
+        self.assertIn("恢复完成", self.cli("result", job["id"]))
+
+    def test_codex_does_not_retry_unconfirmed_tool_side_effects(self):
+        self.fake("codex", """
+            import json, pathlib, sys
+            assert "resume" not in sys.argv
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("结果待核实")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.started","item":{"type":"command_execution"}}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        job = self.start("工具执行未确认")
+        state = self.wait_for(job["id"], {"done", "failed"})
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("副作用", state["error"])
+        self.assertNotIn("recovery", state)
 
     def test_codex_approval_warning_is_reported_as_configuration_failure(self):
         self.fake("codex", """
@@ -754,20 +797,62 @@ class DevAgentsTest(unittest.TestCase):
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual(implementation["prepared_round"], 2)
 
-    def test_plan_review_reports_expired_claude_login(self):
+    def test_standalone_claude_retries_unexecuted_tool_text(self):
+        self.fake("claude", """
+            import json, sys
+            prompt = sys.stdin.read()
+            answer = "已根据材料回答" if "上一轮返回了未执行的工具调用" in prompt else '<invoke name="Read">'
+            print(json.dumps([{"type": "result", "result": answer, "session_id": "fixture-claude"}]))
+        """)
+        result = json.loads(self.cli("ask-claude", "纯文本恢复", "--text", "测试材料", "--wait"))
+        self.assertEqual(result["status"], "done")
+        self.assertEqual(result["backend"], "claude")
+        self.assertEqual(result["recovery"]["attempt"], 2)
+        self.assertEqual(self.cli("result", result["id"]).strip(), "已根据材料回答")
+
+    def test_plan_review_recovers_from_expired_claude_login(self):
         plan = self.prepare("NEEDS_REVIEW\n跨仓草案")
         self.fake("claude", """
             import json, sys
-            sys.stdin.read()
+            assert "跨仓草案" in sys.stdin.read()
             print(json.dumps([{"type": "system"}, {"type": "result", "is_error": True, "result":
                 "Failed to authenticate: this login reached its time limit and cannot be renewed."}]))
             sys.exit(1)
         """)
-        run = self.invoke("plan-review", plan["id"], "-f", str(self.task), "--wait")
-        self.assertNotEqual(run.returncode, 0)
-        review = json.loads(run.stdout)
-        self.assertEqual(review["status"], "failed")
-        self.assertIn("登录已过期", review.get("error", ""))
+        self.fake("codex", """
+            import json, pathlib, sys
+            assert sys.argv[sys.argv.index("-s") + 1] == "read-only"
+            assert "跨仓草案" in sys.stdin.read()
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("APPROVED\\n依据已核对")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-review"}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task), "--wait"))
+        self.assertEqual(review["status"], "done")
+        self.assertEqual(review["backend"], "codex")
+        self.assertEqual(review["requested_reviewer"], "claude")
+        self.assertEqual(review["review_verdict"], "AGREE")
+        self.assertIn("登录已过期", review["recovery"]["reason"])
+        original = pathlib.Path(review["run_dir"]) / "attempts/1/outcome.json"
+        self.assertEqual(json.loads(original.read_text())["backend"], "claude")
+        self.assertEqual(self.resume(plan["id"], "补充要求：收敛", "--consultation", review["id"], "--wait")["handoff_status"], "READY")
+
+    def test_plan_review_recovers_from_fake_claude_tool_calls(self):
+        plan = self.prepare("NEEDS_REVIEW\n真实草案正文")
+        self.fake_plan_reviewer('<invoke name="Read">\n</invoke>')
+        self.fake("codex", """
+            import json, pathlib, sys
+            assert sys.argv[sys.argv.index("-s") + 1] == "read-only"
+            assert "真实草案正文" in sys.stdin.read()
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("CHANGES_REQUIRED\\n需补证据")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-review"}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        review = json.loads(self.cli("plan-review", plan["id"], "-f", str(self.task), "--wait"))
+        self.assertEqual(review["status"], "done")
+        self.assertEqual(review["review_verdict"], "CHANGES_REQUIRED")
+        self.assertIn("未执行的工具调用", review["recovery"]["reason"])
+        self.assertEqual(self.resume(plan["id"], "补充要求：收敛", "--consultation", review["id"], "--wait")["handoff_status"], "NEEDS_REVIEW")
 
     def test_blocking_or_stale_review_cannot_unlock_code(self):
         plan = self.prepare("NEEDS_REVIEW\n跨仓方案")

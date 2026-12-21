@@ -313,13 +313,18 @@ def review_plan(args):
     reviewer = args.reviewer
     state = new_job(reviewer, f"{plan['name']} · 方案交叉讨论", args.timeout)
     state.update(review_of=plan["id"], review_round=plan["round"])
+    state.update(repo=plan["repo"], base=plan["base"], base_commit=plan["base_commit"], read_only=True)
     if reviewer == "claude":
-        claude_command(args.host)
+        if args.host != "local":
+            claude_command(args.host)
         state["host"] = args.host
     else:
         binary("codex")
-        state.update(repo=plan["repo"], base=plan["base"], base_commit=plan["base_commit"],
-                     worktree=str(ROOT / "worktrees" / state["id"]), read_only=True)
+        state["worktree"] = str(ROOT / "worktrees" / state["id"])
+    if reviewer == "codex" or args.host == "local":
+        # 本机评议必须拿到当前轮草案正文，纯文本 Claude 无法读取文件路径。
+        draft = task_text(round_directory(plan_job, plan) / "result.md")
+        text += "\n\n## 当前轮次草案\n\n" + draft
     return enqueue(state, text)
 
 
@@ -331,11 +336,19 @@ def review_feedback(plan, review_id):
     if review["status"] != "done":
         raise ValueError("第二意见尚未完成，请查看审查任务状态")
     text = task_text(round_directory(job, review) / "result.md")
-    verdict, _, explanation = text.partition("\n")
+    return parse_review(text)
+
+
+def parse_review(text):
+    verdict, _, explanation = text.strip().partition("\n")
     verdict = verdict.strip()
-    if verdict not in {"AGREE", "CHANGES_REQUIRED"} or not explanation.strip():
+    # 兼容审查模型常用的明确同意标记，仍要求独立依据。
+    if verdict == "APPROVED":
+        verdict = "AGREE"
+    if (verdict not in {"AGREE", "CHANGES_REQUIRED"} or not explanation.strip()
+            or re.search(r"(?m)^\s*<(?:invoke\b|parameter\b|tool_use\b)", explanation)):
         raise ValueError("第二意见缺少有效结论与依据")
-    return verdict, text
+    return verdict, verdict + "\n" + explanation
 
 
 def implementation_id(plan_id):
@@ -457,6 +470,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         (folder / "task.md").write_text(text, encoding="utf-8")
         state.pop("exit_code", None)
         state.pop("error", None)
+        state.pop("failure_kind", None)
+        state.pop("recovery", None)
         state.pop("delivery_closed", None)
         state.pop("delivery_verified", None)
         previous_handoff = state.pop("handoff_status", None)
@@ -515,7 +530,7 @@ def create_worktree(state):
     check_worktree(repo, worktree)
 
 
-def codex_command(folder, state):
+def codex_command(folder, state, resume_session=None):
     worktree = Path(state["worktree"])
     argv = [binary("codex")]
     if resource_limits(SETTINGS)["enabled"]:
@@ -529,9 +544,9 @@ def codex_command(folder, state):
     # 在新建和续接的子命令中显式设置现有无人值守审批策略。
     approval = ["-c", 'approval_policy="never"']
     output = ["--json", "-o", str(folder / "result.md")]
-    if state.get("round", 1) > 1:
+    if resume_session or state.get("round", 1) > 1:
         check_resume_worktree(state)
-        argv += ["resume", *approval, "-c", f'sandbox_mode="{sandbox}"', *output, "--", state["session_id"], "-"]
+        argv += ["resume", *approval, "-c", f'sandbox_mode="{sandbox}"', *output, "--", resume_session or state["session_id"], "-"]
     else:
         create_worktree(state)
         argv += [*approval, "-s", sandbox, "-C", str(worktree), *output, "-"]
@@ -626,7 +641,7 @@ def acceptance_rules():
     return rule_text("acceptance.md")
 
 
-def run_child(job, state, argv, worktree):
+def run_child(job, state, argv, worktree, recovery_note=""):
     prompt = (job / "task.md").read_text(encoding="utf-8")
     if state.get("purpose") == "requirement" or (state["backend"] == "codex" and not state["read_only"]):
         prompt += "\n\n" + acceptance_rules()
@@ -638,8 +653,10 @@ def run_child(job, state, argv, worktree):
             "下一行起写依据及需修改的条目，不加代码围栏。\n\n" + prompt
         )
     if state["backend"] == "claude":
-        prompt = ("作为独立技术顾问，仅依据下面提供的材料给出判断。"
-                  "请给出建议、依据和还需确认的关键事实。\n\n" + prompt)
+        prompt = ("作为独立技术顾问，工具已禁用，直接阅读下方提供的正文材料。"
+                  "根据材料给出判断、依据和还需确认的事实；缺材料时明确说明，勿输出工具调用。\n\n" + prompt)
+    if recovery_note:
+        prompt += "\n\n## 自动恢复\n\n" + recovery_note
     is_agy = state["backend"] == "agy"
     if is_agy:
         if state.get("purpose") == "requirement":
@@ -721,6 +738,7 @@ def collect_result(job, state, outcome):
     backend = state["backend"]
     if backend == "codex":
         completed = False
+        tool_started = False
         tool_executed = False
         with (job / "events.log").open(encoding="utf-8", errors="replace") as events:
             for line in events:
@@ -736,12 +754,15 @@ def collect_result(job, state, outcome):
                         outcome["session_id"] = session_id
                 elif event.get("type") == "turn.completed":
                     completed = True
-                elif event.get("type") == "item.completed":
+                elif event.get("type") in {"item.started", "item.completed"}:
                     item = event.get("item")
                     if isinstance(item, dict) and item.get("type") in {
                         "command_execution", "tool_call", "mcp_tool_call", "file_change", "web_search",
                     }:
-                        tool_executed = True
+                        if event["type"] == "item.completed":
+                            tool_executed = True
+                        else:
+                            tool_started = True
         if outcome["status"] == "done":
             with (job / "stderr.log").open(encoding="utf-8", errors="replace") as errors:
                 approval_warning = any("This thread is configured to ask a human for approval" in line for line in errors)
@@ -750,7 +771,11 @@ def collect_result(job, state, outcome):
             elif not completed or not outcome.get("session_id"):
                 outcome.update(status="failed", error="Codex 已退出，缺少会话或结束事件，请查看日志")
             elif not state["read_only"] and not tool_executed:
-                outcome.update(status="failed", error="Codex 实施轮次未产生工具执行事件，请核对结果并续接原任务")
+                if tool_started:
+                    outcome.update(status="failed", error="Codex 工具已开始但缺少完成事件，请核对实际副作用后续接")
+                else:
+                    outcome.update(status="failed", failure_kind="no_tools",
+                                   error="Codex 实施轮次未产生工具执行事件，请核对结果并续接原任务")
     elif backend == "claude" and outcome["status"] == "failed" and not outcome.get("error"):
         try:
             response = claude_response(job)
@@ -772,10 +797,92 @@ def collect_result(job, state, outcome):
         else:
             (job / "result.md").write_text(answer, encoding="utf-8")
             outcome["session_id"] = response.get("session_id")
+            if re.search(r"(?m)^\s*<(?:invoke\b|parameter\b|tool_use\b)", answer):
+                outcome.update(status="failed", failure_kind="claude_tool_text",
+                               error="Claude 返回了未执行的工具调用文本，缺少有效回答")
 
     result = job / "result.md"
     if outcome["status"] == "done" and (not result.is_file() or not result.read_text(encoding="utf-8").strip()):
         outcome.update(status="failed", error="进程已退出，结果文件为空，请查看日志")
+    if outcome["status"] == "done" and state.get("review_of"):
+        try:
+            verdict, _ = parse_review(result.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            outcome.update(status="failed", failure_kind="invalid_review", error=str(exc))
+        else:
+            outcome["review_verdict"] = verdict
+
+
+def archive_attempt(folder, state, outcome, attempt):
+    target = folder / "attempts" / str(attempt)
+    target.mkdir(parents=True)
+    for name in ("request.md", "events.log", "stderr.log", "result.md"):
+        source = folder / name
+        if source.is_file():
+            source.rename(target / name)
+    write_state(target / "outcome.json", {"backend": state["backend"], **outcome})
+    return str(target)
+
+
+def run_with_recovery(job, folder, state):
+    expected_session = state.get("session_id") if state.get("round", 1) > 1 else None
+    resume_session = None
+    recovery_note = ""
+    # 每轮最多两次自动恢复；保留此前原始响应，继续使用同一个任务和工作区。
+    for attempt in range(1, 4):
+        if (folder / "cancel").exists():
+            return {"status": "cancelled"}
+        try:
+            if state["backend"] == "codex":
+                argv, worktree = codex_command(folder, state, resume_session)
+            elif state["backend"] == "agy":
+                argv, worktree = agy_command(state)
+            else:
+                argv, worktree = claude_command(state["host"]), ROOT
+        except (OSError, ValueError) as exc:
+            outcome = {"status": "failed", "error": str(exc)}
+        else:
+            if (folder / "cancel").exists():
+                return {"status": "cancelled"}
+            update(job, state, status="running")
+            try:
+                outcome = run_child(folder, state, argv, worktree, recovery_note)
+                collect_result(folder, state, outcome)
+            except OSError as exc:
+                outcome = {"status": "failed", "error": str(exc)}
+        session = outcome.get("session_id")
+        if expected_session and session and session != expected_session:
+            outcome.pop("session_id", None)
+            outcome.update(status="failed", error="执行 Agent 返回的会话与原任务不一致")
+            return outcome
+        if outcome["status"] != "failed" or attempt == 3 or (folder / "cancel").exists():
+            return outcome
+        if state.get("review_of") and state["backend"] == "claude" and state.get("host") == "local":
+            reason = outcome.get("error", "Claude 咨询失败")
+            path = archive_attempt(folder, state, outcome, attempt)
+            update(job, state, backend="codex", requested_reviewer="claude", read_only=True,
+                   worktree=str(ROOT / "worktrees" / state["id"]),
+                   recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            recovery_note = "本机 Claude 未取得有效评议。你是独立只读备选审查人，请核对材料及仓库并给出结论与依据。"
+        elif state["backend"] == "claude" and outcome.get("failure_kind") == "claude_tool_text":
+            reason = outcome["error"]
+            path = archive_attempt(folder, state, outcome, attempt)
+            update(job, state, recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            recovery_note = "上一轮返回了未执行的工具调用。请直接根据正文作答；若材料不足，明确说明缺少的信息。"
+        elif state["backend"] == "codex" and session and outcome.get("failure_kind") in {"no_tools", "invalid_review"}:
+            # 无工具执行或仅只读的格式错误可安全续接原会话，无需重新派任务。
+            reason = outcome["error"]
+            path = archive_attempt(folder, state, outcome, attempt)
+            resume_session = session
+            expected_session = session
+            update(job, state, session_id=session,
+                   recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            if outcome["failure_kind"] == "no_tools":
+                recovery_note = "上一轮没有执行任何工具，任务仍待完成。立即从实际工作区和任务状态检查开始，调用工具执行已授权的工作，核实已有结果后继续，完成或明确受阻后再回复。"
+            else:
+                recovery_note = "上一轮评议缺少有效状态或依据。请按规定首行输出 AGREE 或 CHANGES_REQUIRED，后续写出实际核对的证据。"
+        else:
+            return outcome
 
 
 def worker(job, lease_fd):
@@ -787,21 +894,7 @@ def worker(job, lease_fd):
                 update(job, state, status="cancelled")
                 return
             update(job, state, status="preparing")
-            if state["backend"] == "codex":
-                argv, worktree = codex_command(folder, state)
-            elif state["backend"] == "agy":
-                argv, worktree = agy_command(state)
-            else:
-                argv, worktree = claude_command(state["host"]), ROOT
-            if (folder / "cancel").exists():
-                update(job, state, status="cancelled")
-                return
-            update(job, state, status="running")
-            outcome = run_child(folder, state, argv, worktree)
-            collect_result(folder, state, outcome)
-            if state.get("round", 1) > 1 and outcome.get("session_id", state["session_id"]) != state["session_id"]:
-                outcome.pop("session_id")
-                outcome.update(status="failed", error="执行 Agent 返回的会话与原任务不一致")
+            outcome = run_with_recovery(job, folder, state)
             if state.get("purpose") == "requirement" and outcome["status"] == "done":
                 with (folder / "result.md").open(encoding="utf-8") as result:
                     decision = result.readline().strip()

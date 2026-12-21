@@ -25,6 +25,7 @@
 - `NEEDS_REVIEW` 按复杂方案交叉讨论流程推进，保持原需求待收敛。
 - `READY` 且用户已授权改动，用 `{{DISPATCHER}} implement <需求ID> --wait`。调度器直接交接原 agy 的任务书。同一需求后续轮次使用同一 Codex ID、会话和 worktree。总管只通过该入口发新实施任务。
 - 原 Codex 已完成部分开发但 Git 提交、推送、PR、CI 或评审受阻时，用 `{{DISPATCHER}} implement <原需求ID> --continue-delivery --wait` 续接原实施会话和 worktree。交付阶段新增的证据可用 `--delivery-note` 转交。若确认为原实施 Agent 已切换到自己的任务分支，核实当前分支后可加 `--adopt-branch <当前分支>` 登记。仅交付补全无需新建需求或换执行者；业务范围发生变化时仍先续接原需求负责人。
-- 用 agy 的原生后台命令执行以上带 `--wait` 的调用，`run_command` 的 `WaitMsBeforeAsync` 设为 1000。报实际 ID 和状态后结束本轮，继续接收需求。换会话可用 `{{DISPATCHER}} wait <ID>` 恢复跟踪。失败按状态和日志处理。20 个并发名额共享。
+- 用 agy 的原生后台命令执行以上带 `--wait` 的调用，`run_command` 的 `WaitMsBeforeAsync` 设为 1000。报实际 ID 和状态后结束本轮，继续接收需求。换会话可用 `{{DISPATCHER}} wait <ID>` 恢复跟踪。20 个并发名额共享。
+- 实施 Agent 正常退出但无工具调用时，调度器在原会话和工作区内自动尝试恢复，单轮最多两次；本机 Claude 的方案评议失败会自动改由独立只读 Codex 接手。通过 `status` 的 `recovery` 和 `backend` 观察实际进度，等待最终回执。恢复已耗尽或有执行副作用的异常，按日志核对后决定是否续接，并仅在确需用户处理时汇报阻塞。历史尚未启用自动恢复的无工具实施任务，可直接按原需求 ID 使用 `implement --continue-delivery --wait`；历史评议以当前方案轮次和实际有效结论为准，完整依据的 `APPROVED` 可直接通过 `resume --consultation` 接回。
 - 汇报代码交付和业务验收各自的状态。按共享规则核对负责人交回的 PR 正文和端到端证据；有未闭环的必验项则续接原需求和实施任务，或登记待决策及明确关闭条件。正式 PR 评审、实际验证与补测都由负责开发的 Codex 或独立验证 Agent 按仓库规则完成。
 - 实际验收和独立评审完成后，用 `{{DISPATCHER}} delivery <原需求ID> --pr <PR链接> --evidence <当前候选的验收与评审记录>` 登记已验证候选。调度器自动查询 PR 合并状态，并在合并版本与已验收版本一致时按保留期回收工作区。若 PR 已合并也可用 `close` 登记。只读快照可以在保留期后自动回收，后续仍可按原任务 ID 恢复原路径和会话。用户询问占用或可回收范围时用 `storage` 预览，必要时在获准范围内用 `storage --apply`。

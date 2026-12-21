@@ -193,7 +193,11 @@ def restore_worktree(job, state, git, check_worktree, save):
 def compress_logs(job, state):
     saved = 0
     compressed = 0
-    for folder in [job, *job.glob("round-*")]:
+    rounds = [folder for folder in [job, *job.glob("round-*")]
+              if folder.is_dir() and not folder.is_symlink()]
+    attempts = [attempt for folder in rounds if not (folder / "attempts").is_symlink()
+                for attempt in (folder / "attempts").glob("*")]
+    for folder in [*rounds, *attempts]:
         if folder.is_symlink() or not folder.is_dir():
             continue
         for name in ("events.log", "stderr.log"):
