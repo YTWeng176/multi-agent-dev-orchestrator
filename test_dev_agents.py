@@ -872,6 +872,57 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(gate("command_status")["decision"], "allow")
         self.assertEqual(gate("run_command", CommandLine="dev-agents notifications --unread")["decision"], "allow")
 
+    def test_controller_hook_opens_existing_files_and_github_prs(self):
+        import controller_hook
+        import shlex
+        from unittest.mock import patch
+
+        folder = self.root / "开发任务"
+        folder.mkdir()
+        report = folder / "验收 报告.md"
+        report.write_text("验收结果")
+        task = folder / "task.md"
+        task.write_text("任务书")
+        workspace = folder / "unsafe.code-workspace"
+        workspace.write_text("{}")
+        code = "/test/bin/code"
+        opener = "/test/bin/open"
+        pr = "https://github.com/example/repo/pull/123/files?diff=split#review"
+
+        def gate(command):
+            return controller_hook.gate({"toolCall": {"name": "run_command", "args": {
+                "CommandLine": command, "Cwd": str(folder),
+            }}})
+
+        with patch.object(controller_hook, "editor_binary", return_value=code), \
+                patch.object(controller_hook, "browser_opener", return_value=opener):
+            allowed = {
+                'code "验收 报告.md"': [code, str(report)],
+                'code -r "验收 报告.md" task.md': [code, "-r", str(report), str(task)],
+                f'code {shlex.quote(str(task))}': [code, str(task)],
+                'open -a "Visual Studio Code" task.md': [code, str(task)],
+                f'open {shlex.quote(pr)}': [opener, pr],
+            }
+            for command, expected in allowed.items():
+                with self.subTest(command=command):
+                    result = gate(command)
+                    self.assertEqual(result["decision"], "allow")
+                    self.assertEqual(shlex.split(result["overwrite"]["CommandLine"]), expected)
+            for command in (
+                "code missing.md", "code .", "code unsafe.code-workspace",
+                "code --install-extension example.extension", "code --command foo",
+                "code vscode://example/command", "code task.md && ssh dev",
+                "open -a Terminal task.md", "open file:///tmp/example",
+                "open https://example.com/a/b/pull/123",
+                "open https://github.com.example.com/a/b/pull/123",
+                "open https://github.com/a/../pull/123",
+                "open https://github.com/a/b/issues/123",
+                "open https://github.com/a/b/pull/123;ls",
+                f"open {pr} task.md",
+            ):
+                with self.subTest(command=command):
+                    self.assertEqual(gate(command)["decision"], "deny")
+
     def test_controller_notifications_keep_unread_messages_and_deduplicate_hooks(self):
         import controller_notifications as notifications
         from unittest.mock import patch
