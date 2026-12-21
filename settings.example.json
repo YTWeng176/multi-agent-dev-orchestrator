@@ -2,6 +2,7 @@
   "workspace": "~/Dev-Hub",
   "controller_model": "gemini-4-neon-medium",
   "claude_controller_model": "sonnet",
+  "claude_controller_effort": "high",
   "claude_analysis_model": "sonnet",
   "analysis_model": "gemini-4-neon-high",
   "parallel_jobs": 20,

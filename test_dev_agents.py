@@ -838,6 +838,18 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(result["pr_reviewer"], "agy")
         self.assertEqual(result["prepared_from"], plan["id"])
 
+    def test_claude_controller_launches_with_high_effort(self):
+        import runpy
+        from unittest.mock import patch
+
+        module = runpy.run_path(str(SCRIPT))
+        with patch.dict(module["launch_claude"].__globals__, {"CLAUDE_CONTROLLER_EFFORT": "high", "binary": lambda name: str(self.bins / name)}), \
+                patch("subprocess.call", return_value=0) as launch:
+            self.assertEqual(module["launch_claude"](), 0)
+        argv = launch.call_args.args[0]
+        self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
+
     def test_claude_controller_hook_uses_shared_gate(self):
         import claude_controller_hook as hook
         def gate(name, args):
@@ -846,6 +858,49 @@ class DevAgentsTest(unittest.TestCase):
         for name, args in (("Bash", {"command":"ssh dev ls"}), ("Bash", {"command":"dev-agents list && ls"}), ("Edit", {}), ("Read", {"file_path":str(self.repo/"test.py")})):
             self.assertEqual(gate(name, args)["permissionDecision"], "deny")
         self.assertIn("独立 Claude", hook.context())
+
+    def test_claude_controller_reads_only_its_native_background_output(self):
+        import uuid
+        import claude_controller_hook as hook
+        from unittest.mock import patch
+
+        session = str(uuid.uuid4())
+        other = str(uuid.uuid4())
+        native = self.root / "claude-native"
+        current = native / "hub" / session / "tasks"
+        current.mkdir(parents=True)
+        task = current / "b123.output"
+        task.write_text("后台任务结果")
+        foreign = native / "hub" / other / "tasks" / "b456.output"
+        foreign.parent.mkdir(parents=True)
+        foreign.write_text("其他会话")
+        arbitrary = self.root / "arbitrary.output"
+        arbitrary.write_text("其他文件")
+        link = current / "linked.output"
+        link.symlink_to(arbitrary)
+        with patch.object(hook, "NATIVE_TASK_ROOT", native):
+            def event(path):
+                return {"tool_name": "Read", "tool_input": {"file_path": str(path)}, "session_id": session}
+            approved = hook.gate(event(task))["hookSpecificOutput"]
+            self.assertEqual(approved["permissionDecision"], "allow")
+            self.assertEqual(approved["updatedInput"]["file_path"], str(task))
+            self.assertEqual(hook.permission_request(event(task))["hookSpecificOutput"]["decision"]["behavior"], "allow")
+            for path in (foreign, arbitrary, link, current / "missing.output"):
+                self.assertEqual(hook.gate(event(path))["hookSpecificOutput"]["permissionDecision"], "deny")
+                self.assertEqual(hook.permission_request(event(path))["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
+    def test_claude_permission_request_reuses_controller_allowlist(self):
+        import claude_controller_hook as hook
+        payload = {"tool_name": "Bash", "tool_input": {"command": "dev-agents wait 0123456789ab", "run_in_background": True}}
+        decision = hook.permission_request(payload)["hookSpecificOutput"]["decision"]
+        self.assertEqual(decision["behavior"], "allow")
+        self.assertTrue(decision["updatedInput"]["run_in_background"])
+        self.assertTrue(decision["updatedInput"]["command"].endswith(" wait 0123456789ab"))
+        payload["tool_input"]["command"] = "dev-agents --help"
+        self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "allow")
+        for command in ("git diff", "dev-agents list && ls", "ssh dev ls"):
+            payload["tool_input"]["command"] = command
+            self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "deny")
 
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")
