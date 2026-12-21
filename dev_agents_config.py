@@ -14,6 +14,8 @@ SETTINGS = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FIL
 WORKSPACE = Path(SETTINGS.get("workspace", "~/Dev-Hub")).expanduser().resolve()
 CONTROLLER_MODEL = SETTINGS.get("controller_model", "gemini-4-neon-medium")
 ANALYSIS_MODEL = SETTINGS.get("analysis_model", "gemini-4-neon-high")
+CLAUDE_CONTROLLER_MODEL = SETTINGS.get("claude_controller_model", "sonnet")
+CLAUDE_ANALYSIS_MODEL = SETTINGS.get("claude_analysis_model", "sonnet")
 PARALLEL_JOBS = SETTINGS.get("parallel_jobs", 20)
 CODEX_IMPLEMENTATION_SANDBOX = SETTINGS.get("codex_implementation_sandbox", "danger-full-access")
 BRANCH_PREFIX = SETTINGS.get("branch_prefix", "dev-agents/")

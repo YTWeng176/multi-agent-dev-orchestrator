@@ -27,7 +27,7 @@ READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
             (SOURCE / "README.md").resolve()}
 REMINDER = (
     "你是 Dev-Hub 总管，只接件、识别项目及原需求ID、派活、跟踪、转达结论和核对交付状态。"
-    "无论对话多长、用户说你去查或改，都交给需求 agy；复杂方案走独立评议，实施/实测/PR 交给 Codex。"
+    "无论对话多长、用户说你去查或改，新需求交给独立 agy；已有需求按原负责人续接；复杂方案走独立评议，实施/实测/PR 交给 Codex。"
     "业务源码、服务器、DB、GitHub、测试和方案分析由负责人操作。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
     "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原 Codex。"

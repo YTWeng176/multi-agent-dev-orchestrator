@@ -764,6 +764,8 @@ class DevAgentsTest(unittest.TestCase):
         owner_request = json.loads((pathlib.Path(plan["run_dir"]) / "request.md").read_text())
         owner_prompt = owner_request["message"]["content"][0]["text"]
         executor_prompt = (pathlib.Path(implementation["run_dir"]) / "request.md").read_text()
+        self.assertIn(implementation["worktree"], executor_prompt)
+        self.assertIn("勿把你的本机工作区路径写作实施目标", owner_prompt)
         for prompt in (owner_prompt, executor_prompt):
             self.assertIn("## 端到端验收", prompt)
             self.assertIn("## PR 正文验收", prompt)
@@ -791,6 +793,59 @@ class DevAgentsTest(unittest.TestCase):
             print(json.dumps([{{"type": "system"}}, {{"type": "result", "result": {opinion!r},
                               "session_id": "fixture-reviewer"}}]))
         """)
+
+    def test_claude_controller_routes_owner_agy_review_and_codex_delivery(self):
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
+        self.fake("claude", """
+            import json, pathlib, sys
+            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "plan"
+            assert sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
+            assert "只读模式" in sys.stdin.read()
+            if "--resume" in sys.argv:
+                assert sys.argv[sys.argv.index("--resume") + 1] == "fixture-claude-owner"
+                answer = "READY\\n已收敛的实施任务书"
+            else:
+                answer = "NEEDS_REVIEW\\nClaude 原始方案"
+            print(json.dumps([{"type":"result","result":answer,"session_id":"fixture-claude-owner","is_error":False}]))
+        """)
+        self.fake("agy", """
+            import json, sys
+            prompt = json.load(sys.stdin)["message"]["content"][0]["text"]
+            assert "Claude 原始方案" in prompt and "独立方案评议人" in prompt
+            print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-agy-review","response":"AGREE\\n交叉核对依据"}}))
+        """)
+        plan = json.loads(self.cli("prepare", "Claude 需求", "--text", "复杂开发", "--review-required", "--wait"))
+        self.assertEqual(plan["backend"], "claude")
+        self.assertEqual(plan["controller_backend"], "claude")
+        self.assertEqual(plan["handoff_status"], "NEEDS_REVIEW")
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "核对草案", "--wait"))
+        self.assertEqual(review["backend"], "agy")
+        revised = self.resume(plan["id"], "补充要求：收敛", "--consultation", review["id"], "--wait")
+        self.assertEqual(revised["session_id"], plan["session_id"])
+        self.assertEqual(revised["worktree"], plan["worktree"])
+        self.assertEqual(revised["handoff_status"], "READY")
+        self.fake("codex", """
+            import json, os, pathlib, sys
+            assert os.environ["DEV_AGENTS_PR_REVIEWER"] == "agy"
+            assert "已收敛的实施任务书" in sys.stdin.read()
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("实施结果")
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"command_execution"}}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        result = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(result["pr_reviewer"], "agy")
+        self.assertEqual(result["prepared_from"], plan["id"])
+
+    def test_claude_controller_hook_uses_shared_gate(self):
+        import claude_controller_hook as hook
+        def gate(name, args):
+            return hook.gate({"tool_name": name, "tool_input": args})["hookSpecificOutput"]
+        self.assertEqual(gate("Bash", {"command":"dev-agents list", "run_in_background":True})["permissionDecision"], "allow")
+        for name, args in (("Bash", {"command":"ssh dev ls"}), ("Bash", {"command":"dev-agents list && ls"}), ("Edit", {}), ("Read", {"file_path":str(self.repo/"test.py")})):
+            self.assertEqual(gate(name, args)["permissionDecision"], "deny")
+        self.assertIn("独立 Claude", hook.context())
 
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")

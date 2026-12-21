@@ -1,14 +1,14 @@
 # Multi-Agent Dev Orchestrator
 
-用一个 agy 总管管理多个开发项目，让独立 agy 负责需求，Claude 参与方案评议，Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
+用 agy 或 Claude 总管管理多个开发项目。默认 agy 总管派独立 agy 负责需求、本机 Claude 交叉评议；Claude 总管派独立 Claude 负责需求、agy 交叉评议。Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy/Claude Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
 
 ## 工作流程
 
 ```mermaid
 flowchart TD
-    A["用户 / 总管 agy"] --> B["独立需求 agy"]
+    A["用户 / agy 或 Claude 总管"] --> B["独立需求负责人"]
     B --> C{"复杂方案？"}
-    C -->|是| D["Claude / 只读 Codex 评议"]
+    C -->|是| D["另一模型 / 只读 Codex 评议"]
     D --> B
     C -->|方案就绪且已授权| E["Codex 独立 worktree"]
     E --> F["实际验收与 PR"]
@@ -19,14 +19,14 @@ flowchart TD
     E -.-> G
 ```
 
-- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与 `PreInvocation` Hook 恢复角色；`PreToolUse` Hook 约束总管的工具操作。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
+- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色；`PreToolUse` Hook 约束总管的工具操作。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
 - 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
 - 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，取得同意后再派实施。
 - 每个开发任务以明确 Git 提交为基线，通过独立 worktree 隔离。默认可同时运行 20 个任务，名额在本机共享。
 
 ## 安装
 
-需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 可选，用于独立方案评议。如需要远程 Claude，还需要 SSH 访问对应主机。
+需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 用于 Claude 总管、独立需求负责人或独立方案评议。如需要远程 Claude，还需要 SSH 访问对应主机。
 
 ```bash
 git clone https://github.com/YTWeng176/multi-agent-dev-orchestrator.git
@@ -38,6 +38,8 @@ python3 install.py
 
 安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
+运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet Medium）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过受限文件工具查证固定源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
+
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
 > 示例项目查清分页上限，另一个项目修复附件上传失败，两件独立推进。第二件修复完成后跑真实链路验证。
@@ -48,8 +50,8 @@ python3 install.py
 
 | 命令 | 用途 |
 | --- | --- |
-| `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立 agy 承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
-| `dev-agents plan-review <需求ID> -f plan.md --wait` | 请本机 Claude 独立评议；可用 `--reviewer codex`。 |
+| `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立需求负责人承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
+| `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy → Claude，Claude → agy）；可指定 `--reviewer codex`。 |
 | `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。方案评议回执可使用 `--consultation <评议任务ID>`。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
@@ -106,7 +108,7 @@ dev-agents run-heavy -- python3 package.py
 }
 ```
 
-然后用 `dev-agents ask-claude "咨询" --text "问题" --host review-server --wait`。需要通过跳板机执行 SSH 时，在对应主机配置中加入 `jump_host`。默认咨询和方案评议均使用本机 Claude。
+然后用 `dev-agents ask-claude "咨询" --text "问题" --host review-server --wait`。需要通过跳板机执行 SSH 时，在对应主机配置中加入 `jump_host`。默认咨询使用本机 Claude，方案评议由独立需求负责人所属模型决定。
 
 任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。项目索引由工作台单独保留。
 
