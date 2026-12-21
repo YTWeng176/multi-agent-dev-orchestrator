@@ -170,7 +170,7 @@ def command_arguments(command, cwd=None):
         return None
     binary = argv[0]
     if binary in {"dev-agents", str(DISPATCHER), "~/.local/bin/dev-agents"}:
-        if len(argv) < 2 or argv[1] not in COMMANDS:
+        if len(argv) < 2 or (argv[1] not in COMMANDS and argv[1:] not in (["--help"], ["-h"])):
             return None
         argv[0] = str(DISPATCHER)
     elif binary in {"git", "/usr/bin/git"} and repository_metadata(argv):

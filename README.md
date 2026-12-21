@@ -38,7 +38,7 @@ python3 install.py
 
 安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
-运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet Medium）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过受限文件工具查证固定源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
+运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过受限文件工具查证固定源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 

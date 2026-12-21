@@ -17,7 +17,7 @@ import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from dev_agents_config import (
-    ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_ANALYSIS_MODEL, CLAUDE_CONTROLLER_MODEL, CLAUDE_HOSTS, CODEX_IMPLEMENTATION_SANDBOX, CONTROLLER_MODEL, DISPATCHER,
+    ANALYSIS_MODEL, BRANCH_PREFIX, CLAUDE_ANALYSIS_MODEL, CLAUDE_CONTROLLER_EFFORT, CLAUDE_CONTROLLER_MODEL, CLAUDE_HOSTS, CODEX_IMPLEMENTATION_SANDBOX, CONTROLLER_MODEL, DISPATCHER,
     LEGACY_CLAUDE_HOSTS, PARALLEL_JOBS, SETTINGS, STATE_DIR, WORKSPACE, rule_text,
 )
 
@@ -979,11 +979,12 @@ def launch_claude():
     handler = {"type": "command", "command": command, "timeout": 10}
     hooks = {event: [{"hooks": [handler]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}
     hooks["PreToolUse"] = [{"matcher": "*", "hooks": [handler]}]
+    hooks["PermissionRequest"] = [{"matcher": "*", "hooks": [handler]}]
     environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude",
                        CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     prompt = controller_rules("claude")
     return subprocess.call([binary("claude"), "--restricted", "--model", CLAUDE_CONTROLLER_MODEL,
-                            "--effort", "medium", "--permission-mode", "dontAsk",
+                            "--effort", CLAUDE_CONTROLLER_EFFORT, "--permission-mode", "dontAsk",
                             "--tools", "Bash,Read,TaskOutput,TaskStop,AskUserQuestion",
                             "--strict-mcp-config", "--setting-sources", "",
                             "--settings", json.dumps({"hooks": hooks}),
