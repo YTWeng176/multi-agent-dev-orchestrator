@@ -4,8 +4,10 @@
 import json
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path
 import controller_notifications
 import storage_lifecycle
@@ -32,10 +34,13 @@ REMINDER = (
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
     "真实验收与独立评审完成时用 delivery 原需求ID --pr <链接> --evidence <验收证据> 登记候选，合并后自动识别。"
     "对历史需求用 list --query 查找。"
+    "用户要求查看报告、任务或验收文件时可直接用 code 打开已有文件，"
+    "用 open 打开 GitHub PR 链接。"
 )
 DENY = (
     "总管工具仅负责派活与跟进。请用 dev-agents prepare/resume/defer/plan-review/implement "
     "交由原需求负责人或独立 Agent 执行；查看进度用 list/status/result/log/wait。"
+    "打开已有文件用 code，打开 GitHub PR 用 open。"
 )
 
 
@@ -91,7 +96,68 @@ def repository_metadata(argv):
     return False
 
 
-def command_arguments(command):
+def editor_binary():
+    return shutil.which("code") or (
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+        if sys.platform == "darwin" and Path(
+            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+        ).is_file() else None
+    )
+
+
+def browser_opener():
+    return "/usr/bin/open" if sys.platform == "darwin" else shutil.which("xdg-open")
+
+
+def matches_binary(requested, name, executable):
+    if requested == name:
+        return True
+    try:
+        return bool(executable and Path(requested).is_absolute()
+                    and Path(requested).resolve() == Path(executable).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def open_files(args, cwd):
+    editor = editor_binary()
+    if not editor:
+        return None
+    options = []
+    if args and args[0] in {"-r", "--reuse-window"}:
+        options = [args[0]]
+        args = args[1:]
+    if not args or any(arg.startswith("-") for arg in args):
+        return None
+    files = []
+    try:
+        base = Path(cwd).expanduser() if isinstance(cwd, str) else WORKSPACE
+        if not base.is_absolute():
+            return None
+        for arg in args:
+            path = (base / Path(arg).expanduser()).resolve(strict=True)
+            if not path.is_file() or path.suffix.lower() == ".code-workspace":
+                return None
+            files.append(str(path))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return [editor, *options, *files]
+
+
+def github_pr_url(value):
+    if any(character.isspace() or ord(character) < 32 for character in value):
+        return False
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return False
+    return (url.scheme == "https" and url.netloc.lower() == "github.com"
+            and bool(re.fullmatch(
+                r"/[a-zA-Z0-9-]+/(?!\.{1,2}/)[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*(?:/(?:files|checks|commits))?/?",
+                url.path)))
+
+
+def command_arguments(command, cwd=None):
     if not isinstance(command, str):
         return None
     try:
@@ -108,7 +174,18 @@ def command_arguments(command):
     elif binary in {"git", "/usr/bin/git"} and repository_metadata(argv):
         argv[0] = "/usr/bin/git"
         argv[2] = str(Path(argv[2]).expanduser()) if argv[2].startswith("~/") else argv[2]
+    elif matches_binary(binary, "code", editor_binary()):
+        argv = open_files(argv[1:], cwd)
+    elif matches_binary(binary, "open", browser_opener()) or (sys.platform != "darwin" and binary == "xdg-open"):
+        if argv[1:3] == ["-a", "Visual Studio Code"]:
+            argv = open_files(argv[3:], cwd)
+        elif len(argv) == 2 and github_pr_url(argv[1]) and browser_opener():
+            argv = [browser_opener(), argv[1]]
+        else:
+            return None
     else:
+        return None
+    if not argv:
         return None
     # 统一按参数重新引用，防止命令替换、重定向、管道等变成额外操作。
     return shlex.join(argv)
@@ -124,7 +201,7 @@ def gate(payload):
     if name in STATUS_TOOLS:
         return {"decision": "allow"}
     if name == "run_command":
-        command = command_arguments(args.get("CommandLine"))
+        command = command_arguments(args.get("CommandLine"), args.get("Cwd") or payload.get("cwd"))
         if command:
             return {"decision": "allow", "overwrite": {"CommandLine": command}}
     if name in {"view_file", "read_file"}:
