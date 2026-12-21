@@ -597,6 +597,12 @@ def stop_process(proc):
         proc.wait(timeout=3)
     except ProcessLookupError:
         proc.wait()
+    except PermissionError as error:
+        # macOS may report EPERM when a short-lived child exits between poll and killpg.
+        try:
+            proc.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            raise error from None
     except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)

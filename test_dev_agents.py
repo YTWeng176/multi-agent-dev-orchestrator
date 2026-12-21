@@ -678,6 +678,17 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(state["status"], "failed")
         self.assertIn("结束事件", state["error"])
 
+    def test_stop_process_preserves_result_when_child_just_exited(self):
+        import runpy
+        from unittest.mock import Mock, patch
+
+        stop_process = runpy.run_path(str(SCRIPT))["stop_process"]
+        proc = Mock(pid=123)
+        proc.wait.return_value = 0
+        with patch("os.killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            stop_process(proc)
+        proc.wait.assert_called_once_with(timeout=0.25)
+
     def test_agy_reports_error_result_instead_of_completed(self):
         self.fake("agy", """
             import json
