@@ -816,6 +816,7 @@ class DevAgentsTest(unittest.TestCase):
         """)
         plan = json.loads(self.cli("prepare", "Claude 需求", "--text", "复杂开发", "--review-required", "--wait"))
         self.assertEqual(plan["backend"], "claude")
+        self.assertEqual(plan["controller_backend"], "claude")
         self.assertEqual(plan["handoff_status"], "NEEDS_REVIEW")
         review = json.loads(self.cli("plan-review", plan["id"], "--text", "核对草案", "--wait"))
         self.assertEqual(review["backend"], "agy")

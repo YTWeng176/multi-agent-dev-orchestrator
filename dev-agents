@@ -291,8 +291,10 @@ def start(args):
         if backend == "codex":
             state.update(branch=f"{BRANCH_PREFIX}agent-{job_id}", read_only=args.read_only)
         else:
+            controller_backend = os.getenv("DEV_AGENTS_CONTROLLER_BACKEND")
             state.update(purpose="requirement", read_only=True, analysis_only=args.analysis_only,
-                         review_required=args.review_required)
+                         review_required=args.review_required,
+                         controller_backend=controller_backend if controller_backend in {"agy", "claude"} else backend)
             if backend == "claude":
                 state["host"] = "local"
     elif backend == "agy":
@@ -415,7 +417,8 @@ def implement(args):
             repo=plan["repo"], base=plan["base"], base_commit=plan["base_commit"],
             worktree=str(ROOT / "worktrees" / job_id), branch=f"{BRANCH_PREFIX}agent-{job_id}",
             read_only=False, prepared_from=args.id, prepared_round=plan_round,
-            owner_session=owner_session, pr_reviewer="agy" if plan["backend"] == "claude" else "claude",
+            owner_session=owner_session,
+            pr_reviewer="agy" if plan.get("controller_backend", plan["backend"]) == "claude" else "claude",
         )
         return enqueue(state, brief)
 
