@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
-from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path
+from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path, default_project_hint
 import controller_notifications
 import storage_lifecycle
 
@@ -71,7 +71,7 @@ def task_snapshot():
 
 
 def reminder(payload):
-    message = REMINDER
+    message = REMINDER + "\n" + default_project_hint()
     if payload.get("invocationNum", 0) == 0:
         message += (
             "\n完整规则用 dev-agents rules 读取。以下是磁盘上活动及近期需求记录，"

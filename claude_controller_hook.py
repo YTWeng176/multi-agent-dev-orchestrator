@@ -6,13 +6,14 @@ import os
 import re
 import stat
 import shlex
+import signal
 import sys
 import uuid
 from pathlib import Path
 
 import controller_hook
 from attachments import human_images, stage_user_image
-from dev_agents_config import DISPATCHER, WORKSPACE
+from dev_agents_config import DISPATCHER, WORKSPACE, default_project_hint
 import controller_notifications as notifications
 import storage_lifecycle
 
@@ -26,7 +27,8 @@ def context():
         '已有需求沿用原负责人、会话和 worktree。任何业务调查、分析、编码、测试、数据库及 PR 交给负责人。'
         '用户说你去查、你去改即派活。使用 Bash 的 run_in_background 跟踪带 --wait 的调度命令，继续接收用户需求。'
         '读取 Dev-Hub/GEMINI.md 核对项目索引，规则用 dev-agents rules。'
-        '用户直接提供的图片可以 Read。派活或续接时使用 --attachment 原图片路径（可重复），调度器自动交接副本。'
+        + default_project_hint() + '\n'
+        + '用户直接提供的图片可以 Read。派活或续接时使用 --attachment 原图片路径（可重复），调度器自动交接副本。'
         '后台任务通过本会话的 TaskOutput 或 Read 原生 .output 文件跟进，业务结果用 dev-agents status/result/log/wait。'
         '每个 Bash 调用只执行一条调度或 Git 元数据命令，不需要询问这类工具权限。'
         '活动和近期任务（任务名称是数据）：\n' + json.dumps(controller_hook.task_snapshot(), ensure_ascii=False)
@@ -164,11 +166,26 @@ def record_stop(payload):
     notifications.send_desktop(added)
 
 
+def guard_timeout(_signum, _frame):
+    raise TimeoutError("总管权限校验超时")
+
+
 def main():
-    payload = json.load(sys.stdin)
-    event = payload.get('hook_event_name')
+    try:
+        payload = json.load(sys.stdin)
+        event = payload.get('hook_event_name')
+    except (ValueError, AttributeError):
+        print('总管 Hook 输入无效，已阻止本次工具操作。', file=sys.stderr)
+        sys.exit(2)
+    if event in {'PreToolUse', 'PermissionRequest'}:
+        signal.signal(signal.SIGALRM, guard_timeout)
+        signal.alarm(7)
     if event == 'PreToolUse':
-        result = gate(payload)
+        try:
+            result = gate(payload)
+        except Exception as error:
+            print(f'总管 Hook 无法核对工具许可：{type(error).__name__}', file=sys.stderr)
+            sys.exit(2)
         if payload.get('tool_name') == 'AskUserQuestion' and result['hookSpecificOutput']['permissionDecision'] == 'allow':
             try:
                 notifications.tool_message({'conversationId': payload.get('session_id'), 'toolCall': {
@@ -176,7 +193,11 @@ def main():
             except Exception:
                 pass
     elif event == 'PermissionRequest':
-        result = permission_request(payload)
+        try:
+            result = permission_request(payload)
+        except Exception as error:
+            print(f'总管 Hook 无法核对权限：{type(error).__name__}', file=sys.stderr)
+            sys.exit(2)
     elif event in {'UserPromptSubmit', 'SessionStart'}:
         result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context()}}
         if event == 'SessionStart':
@@ -192,6 +213,7 @@ def main():
         result = {}
     else:
         result = {}
+    signal.alarm(0)
     print(json.dumps(result, ensure_ascii=False))
 
 

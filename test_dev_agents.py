@@ -799,7 +799,8 @@ class DevAgentsTest(unittest.TestCase):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
         self.fake("claude", """
             import json, pathlib, sys
-            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "plan"
+            assert "--restricted" not in sys.argv
+            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "bypassPermissions"
             assert sys.argv[sys.argv.index("--tools") + 1] == "Read,Glob,Grep"
             assert "只读模式" in sys.stdin.read()
             if "--resume" in sys.argv:
@@ -842,7 +843,8 @@ class DevAgentsTest(unittest.TestCase):
         plan = self.prepare("READY\n实现任务书")
         self.fake("claude", """
             import json, pathlib, sys
-            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "acceptEdits"
+            assert "--restricted" not in sys.argv
+            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "bypassPermissions"
             assert "端到端验收" in sys.stdin.read()
             path = pathlib.Path("worker.txt")
             if "--resume" in sys.argv:
@@ -935,6 +937,44 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertEqual(state["recovery"]["attempt"], 3)
                 self.assertEqual(len(list(pathlib.Path(state["run_dir"]).glob("attempts/*"))), 2)
 
+    def test_default_repository_issue_handoff_and_exact_lookup(self):
+        config = json.loads((self.config / "settings.json").read_text())
+        config.update(default_repo=str(self.repo), default_project_name="默认项目")
+        (self.config / "settings.json").write_text(json.dumps(config))
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        self.git("remote", "add", "origin", "git@github.com:fixture/default.git")
+        self.fake("gh", """
+            import json, sys
+            assert sys.argv[1:6] == ["issue","view","7168","--repo","fixture/default"], sys.argv
+            print(json.dumps({"number":7168,"title":"目标 Issue","state":"OPEN",
+                              "url":"https://github.com/fixture/default/issues/7168","body":"独立负责人需要的原始内容"}))
+        """)
+        self.fake("agy", """
+            import json, sys
+            text = json.load(sys.stdin)["message"]["content"][0]["text"]
+            if "GitHub Issue 原始材料" in text:
+                assert "独立负责人需要的原始内容" in text
+            print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-issue-owner","response":"ANALYSIS\\n核对完成"}}))
+        """)
+        other = json.loads(self.cli("prepare", "无关 CI", "--text", "日志偶然引用 7168", "--analysis-only", "--wait"))
+        plan = json.loads(self.cli("prepare", "处理 Issue 7168", "--issue", "7168",
+                                   "--text", "处理 issue7168", "--analysis-only", "--wait"))
+        self.assertEqual(plan["repo"], str(self.repo))
+        self.assertEqual(plan["issue"]["number"], 7168)
+        self.assertEqual(plan["issue"]["url"], "https://github.com/fixture/default/issues/7168")
+        matches = json.loads(self.cli("list", "--issue", "7168"))
+        self.assertEqual([state["id"] for state in matches], [plan["id"]])
+        self.assertNotEqual(other["id"], plan["id"])
+        alternate = self.root / "another-repo"
+        alternate.mkdir()
+        subprocess.run([GIT, "-C", str(alternate), "init", "-q"], check=True)
+        subprocess.run([GIT, "-C", str(alternate), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "Base"], check=True)
+        separate = json.loads(self.cli("prepare", "其他项目", "--text", "另一个项目", "--repo", str(alternate), "--analysis-only", "--wait"))
+        self.assertEqual(separate["repo"], str(alternate))
+        rules = self.cli("rules")
+        self.assertIn("默认项目是 默认项目", rules)
+        self.assertIn("list --issue", rules)
+
     def test_claude_controller_launches_with_high_effort(self):
         import runpy
         from unittest.mock import patch
@@ -945,7 +985,18 @@ class DevAgentsTest(unittest.TestCase):
             self.assertEqual(module["launch_claude"](), 0)
         argv = launch.call_args.args[0]
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        self.assertNotIn("--restricted", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
+        hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]
+        self.assertTrue(hooks["PreToolUse"][0]["hooks"][0]["command"].endswith(" || exit 2"))
         self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
+
+    def test_claude_controller_hook_malformed_input_blocks(self):
+        hook = SCRIPT.with_name("claude_controller_hook.py")
+        result = subprocess.run([sys.executable, str(hook)], input="not-json",
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("阻止", result.stderr)
 
     def test_claude_controller_hook_uses_shared_gate(self):
         import claude_controller_hook as hook

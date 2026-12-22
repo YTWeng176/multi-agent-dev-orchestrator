@@ -38,7 +38,7 @@ python3 install.py
 
 安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
-运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过受限文件工具查证固定源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
+运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过只读文件工具查证任务相关源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
@@ -70,6 +70,8 @@ python3 install.py
 任务书支持 `--text` 与 `-f` 两种输入。Claude 总管可直接读取用户在当前会话提供的截图，并随 `prepare`、`resume` 或 `defer` 使用 `--attachment /absolute/path/screenshot.png` 自动交接（支持多个附件）。副本保存在本机任务目录，续接和本机方案评议、实施继续使用原附件，业务 worktree 不纳入截图。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
+
+可在本机 settings.json 配置 `default_repo`（目标仓库路径）和 `default_project_name`（对话名称）。总管收到未指明项目的需求时使用该仓库；例如先运行 `dev-agents list --issue 123` 查找既有需求，再运行 `dev-agents prepare "处理 Issue 123" --issue 123 --text "处理 issue123" --wait`。调度器从 GitHub 查询该仓库 Issue 正文并交给负责人。显式 `--repo` 覆盖默认仓库。
 
 总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
 
@@ -114,7 +116,7 @@ dev-agents run-heavy -- python3 package.py
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 
-Claude 实施采用本机 Claude Code 的 `acceptEdits` 权限模式，agy 实施采用 `accept-edits` 模式。Claude 实施入口预先许可常见编译、测试、Git 和 PR 命令；两者保留本机及项目已有的工具限制和其他权限要求。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
+Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管使用调度 Hook 与明确工具清单，权限校验异常或超时返回阻断；需求负责人保留只读工具清单。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施采用 `accept-edits` 模式。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
 
 Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用 `read-only`。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 

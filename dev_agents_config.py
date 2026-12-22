@@ -12,6 +12,8 @@ DISPATCHER = HOME / ".local/bin/dev-agents"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 SETTINGS = json.loads(SETTINGS_FILE.read_text(encoding="utf-8")) if SETTINGS_FILE.is_file() else {}
 WORKSPACE = Path(SETTINGS.get("workspace", "~/Dev-Hub")).expanduser().resolve()
+DEFAULT_REPO = SETTINGS.get("default_repo") or ""
+DEFAULT_PROJECT_NAME = SETTINGS.get("default_project_name") or ""
 CONTROLLER_MODEL = SETTINGS.get("controller_model", "gemini-4-neon-medium")
 ANALYSIS_MODEL = SETTINGS.get("analysis_model", "gemini-4-neon-high")
 CLAUDE_CONTROLLER_MODEL = SETTINGS.get("claude_controller_model", "sonnet")
@@ -37,3 +39,13 @@ def rule_text(name):
     if extra.is_file():
         base += "\n\n" + extra.read_text(encoding="utf-8").strip()
     return base
+
+def default_project_hint():
+    if not DEFAULT_REPO:
+        return ""
+    path = Path(DEFAULT_REPO).expanduser().resolve()
+    name = DEFAULT_PROJECT_NAME or path.name
+    return (f"默认项目是 {name}（{path}）。用户未指定其他项目或明确续接其他原需求时，"
+            "新任务及纯 Issue 编号都属于此项目，可省略 --repo；"
+            "先用 list --issue 编号 精确核对原需求，无匹配时 prepare --issue 编号 --text 用户原话 --wait。"
+            "明确指定其他项目时使用其仓库路径，不需要逐仓搜索。")
