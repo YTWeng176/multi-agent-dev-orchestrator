@@ -849,6 +849,7 @@ class DevAgentsTest(unittest.TestCase):
                 assert sys.argv[sys.argv.index("--resume") + 1] == "fixture-implementation-claude"
                 assert path.read_text() == "agy"
             path.write_text("claude")
+            print(json.dumps({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"fixture","content":"ok"}]}}))
             print(json.dumps({"type":"result","result":"已实施","session_id":"fixture-implementation-claude","is_error":False}))
         """)
         self.fake("agy", """
@@ -859,6 +860,7 @@ class DevAgentsTest(unittest.TestCase):
             path = pathlib.Path("worker.txt")
             assert path.read_text() == "claude"
             path.write_text("agy")
+            print(json.dumps({"event":"step_update","step_update":{"step_type":"tool","state":"DONE","tool_info":{"output":"ok"}}}))
             print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-implementation-agy","response":"已实施"}}))
         """)
         first = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
@@ -875,6 +877,63 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertEqual(state[key], first[key])
         self.assertEqual(third["session_id"], first["session_id"])
         self.assertEqual(third["implementation_sessions"]["agy"], second["session_id"])
+
+    def test_claude_implementation_reuses_scoped_node_dependencies_and_path(self):
+        for name in ("app", "other"):
+            folder = self.repo / name
+            folder.mkdir()
+            (folder / "package.json").write_text("{}")
+        (self.repo / ".gitignore").write_text("node_modules\n")
+        self.git("add", ".")
+        self.git("-c", "commit.gpgsign=false", "commit", "-qm", "node manifests")
+        deps = self.repo / "app/node_modules"
+        deps.mkdir()
+        foreign = self.root / "unrelated-deps"
+        foreign.mkdir()
+        (self.repo / "other/node_modules").symlink_to(foreign, target_is_directory=True)
+        plan = self.prepare("READY\n执行开发任务")
+        self.fake("claude", f"""
+            import json, pathlib, sys
+            settings = json.loads(sys.argv[sys.argv.index("--settings") + 1])
+            assert "/opt/homebrew/bin" in settings["env"]["PATH"]
+            dirs = [sys.argv[i+1] for i,arg in enumerate(sys.argv) if arg == "--add-dir"]
+            assert dirs == [{str(deps)!r}], dirs
+            allowed = sys.argv[sys.argv.index("--allowedTools") + 1]
+            assert {str(deps)!r} in allowed and {str(foreign)!r} not in allowed
+            prompt = sys.stdin.read()
+            assert {str(deps)!r} in prompt
+            print(json.dumps({{"type":"user","message":{{"content":[{{"type":"tool_result","content":"ok"}}]}}}}))
+            print(json.dumps({{"type":"result","result":"已验证","session_id":"fixture-path","is_error":False}}))
+        """)
+        state = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
+        self.assertEqual(state["status"], "done")
+        self.assertEqual(state["backend"], "claude")
+
+    def test_alternate_implementers_recover_without_tools(self):
+        for backend in ("claude", "agy"):
+            with self.subTest(backend=backend):
+                plan = self.prepare("READY\n实现任务书")
+                if backend == "claude":
+                    self.fake("claude", """
+                        import json, sys
+                        sys.stdin.read()
+                        print(json.dumps({"type":"result","result":"仅文字，没有工具",
+                                          "session_id":"fixture-no-tools-claude","is_error":False}))
+                    """)
+                else:
+                    self.fake("agy", """
+                        import json, sys
+                        sys.stdin.read()
+                        print(json.dumps({"event":"result","result":{"status":"SUCCESS",
+                              "conversation_id":"fixture-no-tools-agy","response":"仅文字，没有工具"}}))
+                    """)
+                result = self.invoke("implement", plan["id"], "--backend", backend, "--wait")
+                self.assertNotEqual(result.returncode, 0)
+                state = json.loads(result.stdout)
+                self.assertEqual(state["status"], "failed")
+                self.assertEqual(state["failure_kind"], "no_tools")
+                self.assertEqual(state["recovery"]["attempt"], 3)
+                self.assertEqual(len(list(pathlib.Path(state["run_dir"]).glob("attempts/*"))), 2)
 
     def test_claude_controller_launches_with_high_effort(self):
         import runpy

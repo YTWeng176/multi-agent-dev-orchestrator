@@ -526,6 +526,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         state.pop("exit_code", None)
         state.pop("error", None)
         state.pop("failure_kind", None)
+        state.pop("permission_denials", None)
         state.pop("recovery", None)
         state.pop("delivery_closed", None)
         state.pop("delivery_verified", None)
@@ -611,15 +612,15 @@ def codex_command(folder, state, resume_session=None):
     return argv, worktree
 
 
-def agy_command(state):
+def agy_command(state, resume_session=None):
     argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan" if state["read_only"] else "accept-edits",
             "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
     worktree = state.get("worktree")
-    if state["round"] > 1:
+    if resume_session or state["round"] > 1:
         if worktree:
             check_resume_worktree(state)
-        if state.get("session_id"):
-            argv.extend(["--conversation", state["session_id"]])
+        if resume_session or state.get("session_id"):
+            argv.extend(["--conversation", resume_session or state["session_id"]])
         if state.get("implementation_worktree"):
             argv.extend(["--add-dir", state["implementation_worktree"]])
     elif worktree:
@@ -647,23 +648,59 @@ def claude_owner_command(state, resume_session=None):
     return argv, worktree
 
 
+def shared_node_dependencies(state, worktree):
+    """只识别同仓、Git 忽略的依赖目录，不把整个主仓目录交给实施会话。"""
+    repo = Path(state["repo"]).resolve()
+    manifests = git(worktree, "ls-files", "-z", "--", "package.json", ":(glob)**/package.json")
+    directories = []
+    for manifest in manifests.split("\0"):
+        if not manifest:
+            continue
+        relative = Path(manifest).parent / "node_modules"
+        source = repo / relative
+        target = worktree / relative
+        if not source.is_dir() or source.resolve() != source or not source.is_relative_to(repo):
+            continue
+        if not git(repo, "check-ignore", "--", str(relative) + "/", missing_ok=True):
+            continue
+        ignored_path = str(relative) if target.is_symlink() else str(relative) + "/"
+        if not git(worktree, "check-ignore", "--", ignored_path, missing_ok=True):
+            continue
+        if target.is_symlink() and target.resolve() != source:
+            continue
+        directories.append((source, target))
+    return list(dict.fromkeys(directories))
+
+
 def claude_implementation_command(state, resume_session=None):
     worktree = Path(state["worktree"])
-    argv = [binary("claude"), "-p", "--output-format", "json",
+    argv = [binary("claude"), "-p", "--output-format", "stream-json", "--verbose",
             "--model", CLAUDE_ANALYSIS_MODEL, "--effort", "high",
             "--permission-mode", "acceptEdits"]
     # 非交互模式的普通开发命令应按项目权限执行；保留本机显式 deny 及其他权限要求。
     commands = ("git", "gh", "python", "python3", "uv", "pytest", "ruff", "npm", "npx", "pnpm", "yarn",
                 "node", "make", "cargo", "go", "ls", "cat", "rg", "sed", "head", "tail", "wc", "xxd",
-                "pwd", "diff")
-    argv += ["--allowedTools", ",".join(f"Bash({command} *)" for command in commands)]
-    if state.get("round", 1) > 1:
+                "pwd", "diff", "which", "command", "test", "echo")
+    tools = [f"Bash({command} *)" for command in commands]
+    if resume_session or state.get("round", 1) > 1:
         check_resume_worktree(state)
     else:
         create_worktree(state)
     session = resume_session or state.get("session_id")
     if session:
         argv += ["--resume", session]
+    # CLI 会话设置覆盖用户全局 settings 中可能固定且缺少 Homebrew/nvm 的 PATH。
+    # 沿用 worker 的资源调度 PATH，避免子工具丢失名额控制。
+    runtime = resource_environment(ROOT, SETTINGS)
+    argv += ["--settings", json.dumps({"env": {"PATH": runtime.get("PATH", os.defpath)}})]
+    for source, target in shared_node_dependencies(state, worktree):
+        argv += ["--add-dir", str(source)]
+        relative = target.relative_to(worktree)
+        if (not target.exists() and not target.is_symlink()
+                and git(worktree, "check-ignore", "--", str(relative), missing_ok=True)):
+            for destination in (relative, "./" + str(relative), target):
+                tools.append(f"Bash({shlex.join(['ln', '-s', str(source), str(destination)])})")
+    argv += ["--allowedTools", ",".join(tools)]
     if state.get("attachments"):
         argv += ["--add-dir", str(Path(state["run_dir"]) / "attachments")]
     return argv, worktree
@@ -729,6 +766,11 @@ def read_agy_result(events, details, eof):
             continue
         if event.get("event") == "init" and event.get("conversation_id"):
             details["session_id"] = event["conversation_id"]
+        step = event.get("step_update")
+        if isinstance(step, dict) and step.get("step_type") == "tool":
+            details["tool_started"] = True
+            if step.get("state") == "DONE" and isinstance(step.get("tool_info"), dict) and "output" in step["tool_info"]:
+                details["tool_executed"] = True
         if event.get("event") == "result" and isinstance(event.get("result"), dict):
             return event["result"]
 
@@ -755,6 +797,13 @@ def run_child(job, state, argv, worktree, recovery_note=""):
     if state.get("prepared_from"):
         prompt += ("\n\n本轮实施工作区由调度器分配：" + str(worktree) +
                    "。需求负责人的只读工作区路径仅用于调查证据，实际实施在本工作区完成；用户明确指定的其他目标范围仍按授权核对。")
+    if state.get("prepared_from") and state["backend"] == "claude":
+        deps = shared_node_dependencies(state, Path(worktree))
+        if deps:
+            prompt += ("\n\n本机已核验的同仓依赖目录（仅复用已忽略的依赖；软链也必须被 Git 忽略。共享目录不要安装或修改，"
+                       "若依赖版本与本轮锁文件不匹配，使用本 worktree 的独立依赖安装）：\n"
+                       + "\n".join(f"{source} -> {target}" for source, target in deps))
+        prompt += "\n本轮环境已注入本机开发工具 PATH，先用 command -v 或直接调用所需二进制。"
     if state.get("review_of"):
         prompt = (
             "你是独立方案评议人。根据原需求、事实和负责人草案独立检查方案的必要性、接口边界、"
@@ -845,14 +894,45 @@ def run_child(job, state, argv, worktree, recovery_note=""):
                 time.sleep(0.15)
 
 
+def claude_events(job):
+    raw = (job / "events.log").read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        # 实施使用 Claude 的流式事件，咨询继续兼容原 JSON 返回。
+        parsed = [json.loads(line) for line in raw.splitlines() if line.strip()]
+    return parsed if isinstance(parsed, list) else [parsed]
+
+
 def claude_response(job):
-    response = json.loads((job / "events.log").read_text(encoding="utf-8"))
-    if isinstance(response, list):
-        response = next((event for event in reversed(response)
-                         if isinstance(event, dict) and event.get("type") == "result"), None)
+    response = next((event for event in reversed(claude_events(job))
+                     if isinstance(event, dict) and (event.get("type") == "result" or "result" in event)), None)
     if not isinstance(response, dict):
         raise ValueError("Claude 未返回咨询结果")
     return response
+
+
+def claude_tool_activity(job):
+    started = False
+    executed = False
+    for event in claude_events(job):
+        if not isinstance(event, dict):
+            continue
+        message = event.get("message", {})
+        if not isinstance(message, dict):
+            continue
+        blocks = message.get("content", [])
+        if not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                started = True
+            elif block.get("type") == "tool_result":
+                started = True
+                executed = executed or not block.get("is_error")
+    return started, executed
 
 
 def collect_result(job, state, outcome):
@@ -918,9 +998,27 @@ def collect_result(job, state, outcome):
         else:
             (job / "result.md").write_text(answer, encoding="utf-8")
             outcome["session_id"] = response.get("session_id")
+            denials = response.get("permission_denials")
+            if state.get("prepared_from") and isinstance(denials, list) and denials:
+                outcome["permission_denials"] = len(denials)
             if re.search(r"(?m)^\s*<(?:invoke\b|parameter\b|tool_use\b)", answer):
                 outcome.update(status="failed", failure_kind="claude_tool_text",
                                error="Claude 返回了未执行的工具调用文本，缺少有效回答")
+
+    if outcome["status"] == "done" and state.get("prepared_from") and state["backend"] in {"claude", "agy"}:
+        if state["backend"] == "claude":
+            started, executed = claude_tool_activity(job)
+        else:
+            started = outcome.pop("tool_started", False)
+            executed = outcome.pop("tool_executed", False)
+        if not outcome.get("session_id"):
+            outcome.update(status="failed", error="实施 Agent 未返回会话 ID")
+        elif not executed:
+            if started:
+                outcome.update(status="failed", error=f"{state['backend']} 工具已开始但没有成功回执，请核对实际副作用后续接")
+            else:
+                outcome.update(status="failed", failure_kind="no_tools",
+                               error=f"{state['backend']} 实施轮次未产生工具执行回执，续接原任务")
 
     result = job / "result.md"
     if outcome["status"] == "done" and (not result.is_file() or not result.read_text(encoding="utf-8").strip()):
@@ -957,7 +1055,7 @@ def run_with_recovery(job, folder, state):
             if state["backend"] == "codex":
                 argv, worktree = codex_command(folder, state, resume_session)
             elif state["backend"] == "agy":
-                argv, worktree = agy_command(state)
+                argv, worktree = agy_command(state, resume_session)
             elif state.get("purpose") == "requirement":
                 argv, worktree = claude_owner_command(state, resume_session)
             elif state.get("prepared_from") and not state["read_only"]:
@@ -1000,7 +1098,8 @@ def run_with_recovery(job, folder, state):
             path = archive_attempt(folder, state, outcome, attempt)
             update(job, state, recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
             recovery_note = "上一轮返回了未执行的工具调用。请直接根据正文作答；若材料不足，明确说明缺少的信息。"
-        elif state["backend"] == "codex" and session and outcome.get("failure_kind") in {"no_tools", "invalid_review"}:
+        elif session and (outcome.get("failure_kind") == "no_tools" or
+                          state["backend"] == "codex" and outcome.get("failure_kind") == "invalid_review"):
             # 无工具执行或仅只读的格式错误可安全续接原会话，无需重新派任务。
             reason = outcome["error"]
             path = archive_attempt(folder, state, outcome, attempt)
