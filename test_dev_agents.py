@@ -848,6 +848,10 @@ class DevAgentsTest(unittest.TestCase):
             self.assertEqual(module["launch_claude"](), 0)
         argv = launch.call_args.args[0]
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings["viewMode"], "default")
+        self.assertIs(settings["verbose"], False)
+        self.assertTrue(settings["hooks"]["PreToolUse"])
         self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
 
     def test_claude_controller_hook_uses_shared_gate(self):
