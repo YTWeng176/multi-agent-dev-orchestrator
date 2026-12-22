@@ -1230,7 +1230,7 @@ def launch_claude():
                             "--effort", CLAUDE_CONTROLLER_EFFORT, "--permission-mode", "bypassPermissions",
                             "--tools", "Bash,Read,TaskOutput,TaskStop,AskUserQuestion",
                             "--strict-mcp-config", "--setting-sources", "",
-                            "--settings", json.dumps({"hooks": hooks}),
+                            "--settings", json.dumps({"hooks": hooks, "viewMode": "default", "verbose": False}),
                             "--append-system-prompt", prompt], cwd=WORKSPACE, env=environment)
 
 

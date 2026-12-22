@@ -1019,8 +1019,10 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
         self.assertNotIn("--restricted", argv)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
-        hooks = json.loads(argv[argv.index("--settings") + 1])["hooks"]
-        self.assertTrue(hooks["PreToolUse"][0]["hooks"][0]["command"].endswith(" || exit 2"))
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertEqual(settings["viewMode"], "default")
+        self.assertIs(settings["verbose"], False)
+        self.assertTrue(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].endswith(" || exit 2"))
         self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
 
     def test_claude_controller_hook_malformed_input_blocks(self):
