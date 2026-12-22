@@ -1298,6 +1298,32 @@ class DevAgentsTest(unittest.TestCase):
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual(implementation["prepared_from"], plan["id"])
 
+    def test_controller_interaction_rules_reinjected_for_both_backends(self):
+        style = (SCRIPT.parent / "controller-interaction.md").read_text().strip()
+        self.assertIn("🙋 需要你决定的：无", style)
+        local_preference = "用户约定：汇报只附必要的验收证据。"
+        (self.config / "controller-interaction.local.md").write_text(local_preference)
+        style += "\n\n" + local_preference
+        for backend in ("agy", "claude"):
+            env = dict(self.env, DEV_AGENTS_CONTROLLER_BACKEND=backend)
+            result = subprocess.run([sys.executable, str(SCRIPT), "rules"], env=env,
+                                    cwd=self.repo, text=True, capture_output=True, check=True)
+            self.assertIn(style, result.stdout)
+        for event in (
+            {"hookEventName": "PreInvocation", "invocationNum": 0},
+            {"hookEventName": "PreInvocation", "invocationNum": 99},
+        ):
+            result = subprocess.run([sys.executable, str(SCRIPT.with_name("controller_hook.py"))],
+                                    input=json.dumps(event), env=self.env, text=True,
+                                    capture_output=True, check=True)
+            message = json.loads(result.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn(style, message)
+        for event in ("SessionStart", "UserPromptSubmit"):
+            result = subprocess.run([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
+                                    input=json.dumps({"hook_event_name": event, "source": "compact"}), env=self.env,
+                                    text=True, capture_output=True, check=True)
+            self.assertIn(style, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
     def test_controller_hook_reinforces_role_and_blocks_business_tools(self):
         import controller_hook
         from unittest.mock import patch

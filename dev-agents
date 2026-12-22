@@ -1244,7 +1244,8 @@ def controller_rules(backend=None):
                "使用 Bash 的 run_in_background 后台跟踪带 --wait 的调用。"
                if backend == "claude" else "当前总管是 agy，新需求交独立 agy High，复杂方案交本机 Claude 评议。")
     prompt = routing + "\n\n" + default_project_hint() + "\n\n" + rule_text("controller.md")
-    return prompt.replace("{{DISPATCHER}}", shlex.quote(str(BIN))) + "\n\n" + acceptance_rules()
+    return (prompt.replace("{{DISPATCHER}}", shlex.quote(str(BIN))) + "\n\n" + acceptance_rules()
+            + "\n\n" + rule_text("controller-interaction.md"))
 
 
 def positive_integer(value):

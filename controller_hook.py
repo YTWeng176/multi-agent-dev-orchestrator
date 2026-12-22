@@ -8,7 +8,7 @@ import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
-from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path, default_project_hint
+from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path, default_project_hint, rule_text
 import controller_notifications
 import storage_lifecycle
 
@@ -24,6 +24,7 @@ STATUS_TOOLS = {
 }
 READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
             rule_path("controller.md").resolve(), rule_path("acceptance.md").resolve(),
+            rule_path("controller-interaction.md").resolve(),
             (SOURCE / "README.md").resolve()}
 REMINDER = (
     "你是 Dev-Hub 总管，只接件、识别项目及原需求ID、派活、跟踪、转达结论和核对交付状态。"
@@ -71,7 +72,7 @@ def task_snapshot():
 
 
 def reminder(payload):
-    message = REMINDER + "\n" + default_project_hint()
+    message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
     if payload.get("invocationNum", 0) == 0:
         message += (
             "\n完整规则用 dev-agents rules 读取。以下是磁盘上活动及近期需求记录，"
