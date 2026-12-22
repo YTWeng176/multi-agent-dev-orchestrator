@@ -71,7 +71,7 @@ python3 install.py
 
 ## 配置
 
-可在本机 settings.json 配置 `default_repo`（目标仓库路径）和 `default_project_name`（对话名称）。总管收到未指明项目的需求时使用该仓库；例如先运行 `dev-agents list --issue 123` 查找既有需求，再运行 `dev-agents prepare "处理 Issue 123" --issue 123 --text "处理 issue123" --wait`。调度器从 GitHub 查询该仓库 Issue 正文并交给负责人。显式 `--repo` 覆盖默认仓库。
+可在本机 settings.json 配置 `default_repo`（目标仓库路径）和 `default_project_name`（对话名称）。总管收到未指明项目的需求时使用该仓库；例如先运行 `dev-agents list --issue 123` 查找既有需求，再运行 `dev-agents prepare "处理 Issue 123" --issue 123 --text "处理 issue123" --wait`。调度器从 GitHub 查询该仓库 Issue 正文并交给负责人，独立保留用户原始授权，供后续方案交接及实施时核对。显式 `--repo` 覆盖默认仓库。
 
 总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
 
