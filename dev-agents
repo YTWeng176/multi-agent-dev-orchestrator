@@ -26,12 +26,14 @@ from resource_gate import (
     limits as resource_limits, snapshot as resource_snapshot,
 )
 import storage_lifecycle as storage
+from attachments import store_images
 
 SCRIPT = Path(__file__).resolve()
 BIN = DISPATCHER
 HOME_DIR = Path.home()
 ROOT = STATE_DIR
 ACTIVE = {"queued", "preparing", "running"}
+IMPLEMENTERS = ("codex", "claude", "agy")
 START_COMMANDS = {
     "start": ("codex", "派给本机 Codex"),
     "prepare": ("agy", "让独立需求负责人承接需求"),
@@ -179,7 +181,8 @@ def append_pending(args):
         raise ValueError("请将补充登记到原需求负责人")
     with pending_lock(job):
         notes = pending_notes(job)
-        notes.append({"text": input_text(args), "at": timestamp()})
+        notes.append({"text": input_text(args), "at": timestamp(),
+                      "attachments": store_images(job / "attachments", args.attachment)})
         write_state(job / "pending.json", notes)
     show({"id": args.id, "pending": len(notes)})
 
@@ -196,7 +199,8 @@ def resume_with_pending(args):
         if not args.pending:
             text = "\n\n".join(filter(None, (text, input_text(args))))
         state = resume_job(job, text, args.timeout, intent=args.intent,
-                           consultation=args.consultation, review_required=args.review_required)
+                           consultation=args.consultation, review_required=args.review_required,
+                           attachments=[path for note in notes for path in note.get("attachments", [])] + args.attachment)
         if notes:
             write_state(job / "pending.json", [])
         return state
@@ -268,9 +272,11 @@ def repo_and_base(directory, base):
     return {"repo": repo, "base": base, "base_commit": commit}
 
 
-def enqueue(state, text):
+def enqueue(state, text, attachments=()):
     job = Path(state["run_dir"])
     job.mkdir(parents=True, exist_ok="prepared_from" in state)
+    if attachments:
+        state["attachments"] = store_images(job / "attachments", attachments)
     (job / "task.md").write_text(text, encoding="utf-8")
     with (job / "lease").open("a") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
@@ -305,7 +311,9 @@ def start(args):
     else:
         claude_command(args.host)
         state["host"] = args.host
-    return enqueue(state, text)
+    if backend == "claude" and args.command != "prepare" and args.attachment:
+        raise ValueError("请使用 prepare 将图片交给本机 Claude 需求负责人")
+    return enqueue(state, text, args.attachment)
 
 
 def review_plan(args):
@@ -332,7 +340,12 @@ def review_plan(args):
         # 本机评议必须拿到当前轮草案正文，纯文本 Claude 无法读取文件路径。
         draft = task_text(round_directory(plan_job, plan) / "result.md")
         text += "\n\n## 当前轮次草案\n\n" + draft
-    return enqueue(state, text)
+    images = list(plan.get("attachments", [])) + args.attachment
+    if reviewer == "claude" and args.host != "local":
+        if args.attachment:
+            raise ValueError("远程顾问不接收本机附件，请使用本机评议")
+        images = []
+    return enqueue(state, text, images)
 
 
 def review_feedback(plan, review_id):
@@ -360,6 +373,14 @@ def parse_review(text):
 
 def implementation_id(plan_id):
     return uuid.uuid5(uuid.NAMESPACE_URL, f"dev-agents/implementation/{plan_id}").hex[:12]
+
+
+def implementation_reviewer(backend, controller):
+    if backend == "claude":
+        return "agy"
+    if backend == "agy":
+        return "claude"
+    return "agy" if controller == "claude" else "claude"
 
 
 def implement(args):
@@ -394,47 +415,59 @@ def implement(args):
             state = read_state(job)
             if state.get("prepared_from") != args.id:
                 raise ValueError("实施任务已被占用")
-            if state["prepared_round"] == plan_round and not args.continue_delivery:
+            selected = args.backend or state["backend"]
+            switching = selected != state["backend"]
+            if state["prepared_round"] == plan_round and not args.continue_delivery and not switching:
                 if args.adopt_branch:
                     raise ValueError("同一轮交付续接请同时使用 --continue-delivery")
                 return status(job)
-            if args.continue_delivery and state["prepared_round"] == plan_round:
+            if (args.continue_delivery or switching) and state["prepared_round"] == plan_round:
                 brief = (
                     "继续原任务已授权的开发交付。保留本会话的修改、工作区、验收证据及已确认决策，"
                     "先查实际分支、提交、既有 PR 和当前候选；按仓库规范补齐尚未完成的验证、Git 提交、"
                     "推送、PR 创建或更新、CI 及独立评审。已完成且仍适用的证据复用，"
                     "按原授权处理必修问题。待决事项如实保留，项目权限和生产操作限制继续适用。"
                 )
+            if switching:
+                binary(selected)
+                brief += "\n\n用户要求更换实施 Agent。复用原工作区，先核对已有修改、提交、PR 和验证记录，再继续该需求。此前实现结果：\n" + task_text(result_path)
+                previous = Path(state["result"])
+                if previous.is_file():
+                    brief += "\n\n原实施回执：\n" + previous.read_text(encoding="utf-8")
             if args.delivery_note:
                 brief += "\n\n交付补充信息：\n" + args.delivery_note
             return resume_job(job, brief, args.timeout, prepared_round=plan_round,
-                              owner_session=owner_session, adopt_branch=args.adopt_branch)
+                              owner_session=owner_session, adopt_branch=args.adopt_branch,
+                              attachments=plan.get("attachments", []), implementation_backend=selected,
+                              controller_backend=plan.get("controller_backend", plan["backend"]))
         if args.continue_delivery or args.adopt_branch:
-            raise ValueError("交付续接和分支登记需要已有 Codex 实施任务")
-        binary("codex")
-        state = new_job("codex", plan["name"], args.timeout or 3600, job_id)
+            raise ValueError("交付续接和分支登记需要已有实施任务")
+        selected = args.backend or "codex"
+        binary(selected)
+        state = new_job(selected, plan["name"], args.timeout or 3600, job_id)
         state.update(
             repo=plan["repo"], base=plan["base"], base_commit=plan["base_commit"],
             worktree=str(ROOT / "worktrees" / job_id), branch=f"{BRANCH_PREFIX}agent-{job_id}",
             read_only=False, prepared_from=args.id, prepared_round=plan_round,
-            owner_session=owner_session,
-            pr_reviewer="agy" if plan.get("controller_backend", plan["backend"]) == "claude" else "claude",
+            owner_session=owner_session, controller_backend=plan.get("controller_backend", plan["backend"]),
+            pr_reviewer=implementation_reviewer(selected, plan.get("controller_backend", plan["backend"])),
         )
-        return enqueue(state, brief)
+        return enqueue(state, brief, plan.get("attachments", []))
 
 
 def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_session=None,
-               consultation=None, review_required=False, adopt_branch=None):
+               consultation=None, review_required=False, adopt_branch=None, attachments=(), implementation_backend=None,
+               controller_backend=None):
     with (job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError("任务正在排队或运行，结束后再续接") from None
         state = read_state(job)
-        if state["backend"] not in {"codex", "agy"} and state.get("purpose") != "requirement":
+        if state["backend"] not in {"codex", "agy"} and state.get("purpose") != "requirement" and not state.get("prepared_from"):
             raise ValueError("续接入口适用于本机实施或需求负责人任务")
         if state.get("prepared_from") and prepared_round is None and os.getenv("DEV_AGENTS_CONTROLLER"):
-            raise ValueError("请先续接原需求负责人，再用 implement 交给原 Codex")
+            raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
         if (intent or consultation or review_required) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
         verdict = None
@@ -442,10 +475,11 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             verdict, feedback = review_feedback(state, consultation)
             text += f"\n\n## 本轮已核对的独立意见\n\n{feedback}"
         session_id = state.get("session_id")
-        if not isinstance(session_id, str) or not session_id.strip():
+        switching = implementation_backend and implementation_backend != state["backend"]
+        if not switching and (not isinstance(session_id, str) or not session_id.strip()):
             raise ValueError("原任务没有可续接的会话 ID，请先查看原任务日志")
-        if adopt_branch and (state["backend"] != "codex" or state["read_only"] or not state.get("worktree")):
-            raise ValueError("仅可登记原 Codex 实施工作区当前分支")
+        if adopt_branch and (state["read_only"] or not state.get("worktree")):
+            raise ValueError("仅可登记原实施工作区当前分支")
         if state.get("worktree"):
             storage.restore_worktree(job, state, git, check_worktree, write_state)
             check_resume_worktree(state, adopt_branch)
@@ -467,7 +501,20 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                         linked_worktree = None
         if state["status"] in ACTIVE:
             update(job, state, status="interrupted", error="后台进程已退出，可检查已有日志与工作区")
+        images = store_images(job / "attachments", attachments)
         write_state(round_directory(job, state) / "outcome.json", state)
+        if images:
+            state["attachments"] = list(dict.fromkeys(state.get("attachments", []) + images))
+        if switching:
+            sessions = dict(state.get("implementation_sessions", {}))
+            if session_id:
+                sessions[state["backend"]] = session_id
+            state.update(backend=implementation_backend, implementation_sessions=sessions,
+                         controller_backend=controller_backend,
+                         pr_reviewer=implementation_reviewer(implementation_backend, controller_backend))
+            state.pop("session_id", None)
+            if sessions.get(implementation_backend):
+                state["session_id"] = sessions[implementation_backend]
         number = state.get("round", 1) + 1
         folder = job / f"round-{number}"
         # 保留上次在写入任务书后、提交后台进程前中断的文件。
@@ -552,11 +599,11 @@ def codex_command(folder, state, resume_session=None):
     # 在新建和续接的子命令中显式设置现有无人值守审批策略。
     approval = ["-c", 'approval_policy="never"']
     output = ["--json", "-o", str(folder / "result.md")]
-    if resume_session or state.get("round", 1) > 1:
+    if resume_session or (state.get("round", 1) > 1 and state.get("session_id")):
         check_resume_worktree(state)
         argv += ["resume", *approval, "-c", f'sandbox_mode="{sandbox}"', *output, "--", resume_session or state["session_id"], "-"]
     else:
-        if state.get("requested_reviewer") and worktree.is_dir():
+        if (state.get("requested_reviewer") or state.get("round", 1) > 1) and worktree.is_dir():
             check_resume_worktree(state)
         else:
             create_worktree(state)
@@ -565,17 +612,20 @@ def codex_command(folder, state, resume_session=None):
 
 
 def agy_command(state):
-    argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan",
+    argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan" if state["read_only"] else "accept-edits",
             "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
     worktree = state.get("worktree")
     if state["round"] > 1:
         if worktree:
             check_resume_worktree(state)
-        argv.extend(["--conversation", state["session_id"]])
+        if state.get("session_id"):
+            argv.extend(["--conversation", state["session_id"]])
         if state.get("implementation_worktree"):
             argv.extend(["--add-dir", state["implementation_worktree"]])
     elif worktree:
         create_worktree(state)
+    if state.get("attachments"):
+        argv.extend(["--add-dir", str(Path(state["run_dir"]) / "attachments")])
     return argv, worktree or state["repo"]
 
 
@@ -592,6 +642,30 @@ def claude_owner_command(state, resume_session=None):
         create_worktree(state)
     if state.get("implementation_worktree"):
         argv += ["--add-dir", state["implementation_worktree"]]
+    if state.get("attachments"):
+        argv += ["--add-dir", str(Path(state["run_dir"]) / "attachments")]
+    return argv, worktree
+
+
+def claude_implementation_command(state, resume_session=None):
+    worktree = Path(state["worktree"])
+    argv = [binary("claude"), "-p", "--output-format", "json",
+            "--model", CLAUDE_ANALYSIS_MODEL, "--effort", "high",
+            "--permission-mode", "acceptEdits"]
+    # 非交互模式的普通开发命令应按项目权限执行；保留本机显式 deny 及其他权限要求。
+    commands = ("git", "gh", "python", "python3", "uv", "pytest", "ruff", "npm", "npx", "pnpm", "yarn",
+                "node", "make", "cargo", "go", "ls", "cat", "rg", "sed", "head", "tail", "wc", "xxd",
+                "pwd", "diff")
+    argv += ["--allowedTools", ",".join(f"Bash({command} *)" for command in commands)]
+    if state.get("round", 1) > 1:
+        check_resume_worktree(state)
+    else:
+        create_worktree(state)
+    session = resume_session or state.get("session_id")
+    if session:
+        argv += ["--resume", session]
+    if state.get("attachments"):
+        argv += ["--add-dir", str(Path(state["run_dir"]) / "attachments")]
     return argv, worktree
 
 
@@ -676,10 +750,10 @@ def acceptance_rules():
 
 def run_child(job, state, argv, worktree, recovery_note=""):
     prompt = (job / "task.md").read_text(encoding="utf-8")
-    if state.get("purpose") == "requirement" or (state["backend"] == "codex" and not state["read_only"]):
+    if state.get("purpose") == "requirement" or not state.get("read_only", True):
         prompt += "\n\n" + acceptance_rules()
-    if state["backend"] == "codex" and state.get("prepared_from"):
-        prompt += ("\n\n本轮 Codex 实施工作区由调度器分配：" + str(worktree) +
+    if state.get("prepared_from"):
+        prompt += ("\n\n本轮实施工作区由调度器分配：" + str(worktree) +
                    "。需求负责人的只读工作区路径仅用于调查证据，实际实施在本工作区完成；用户明确指定的其他目标范围仍按授权核对。")
     if state.get("review_of"):
         prompt = (
@@ -688,7 +762,7 @@ def run_child(job, state, argv, worktree, recovery_note=""):
             "若有会影响实施的未决问题，第一行写 CHANGES_REQUIRED；可接受才写 AGREE。"
             "下一行起写依据及需修改的条目，不加代码围栏。\n\n" + prompt
         )
-    if state["backend"] == "claude" and state.get("purpose") != "requirement":
+    if state["backend"] == "claude" and state.get("purpose") != "requirement" and not state.get("attachments") and state.get("read_only", True):
         prompt = ("作为独立技术顾问，工具已禁用，直接阅读下方提供的正文材料。"
                   "根据材料给出判断、依据和还需确认的事实；缺材料时明确说明，勿输出工具调用。\n\n" + prompt)
     if recovery_note:
@@ -704,13 +778,13 @@ def run_child(job, state, argv, worktree, recovery_note=""):
             intent += "本轮只可读取固定工作区及明确加入的资料。若需要实时数据库、服务或其他运行证据，列出具体查证问题，由总管安排只读 agy 补证，再续接本需求。"
         implementation = state.get("implementation_worktree")
         if implementation:
-            intent += f"已有 Codex 工作区 {implementation} 可只读核对本需求的最新代码和改动。"
+            intent += f"已有实施工作区 {implementation} 可只读核对本需求的最新代码和改动。"
         prompt = (
             "你是这个需求的独立负责人，在只读模式下查证、定范围、写验收条件。"
             "延续本会话里该需求的已确认背景。项目和环境操作沿用目标仓库授权。"
             "第一行必须恰好是以下状态之一，下一行起写正文，直接输出，省略代码围栏。"
-            "\nREADY：依据、范围和验收条件齐全，用户已授权实施。正文直接写给 Codex，"
-            "包含目标、证据、改动边界、验收和交付要求。你的只读工作区仅为调查现场，Codex 另有实施工作区，勿把你的本机工作区路径写作实施目标。续接时写本次增量，注明应保留的已确认行为。"
+            "\nREADY：依据、范围和验收条件齐全，用户已授权实施。正文直接写给实施 Agent，"
+            "包含目标、证据、改动边界、验收和交付要求。你的只读工作区仅为调查现场，实施方另有独立工作区，勿把你的本机工作区路径写作实施目标。续接时写本次增量，注明应保留的已确认行为。"
             "\nANALYSIS：用户只要求调查或只要方案。正文写结论、证据和未验证项。"
             "\nNEEDS_INPUT：缺用户决策或授权。正文写需要拍板的问题。"
             "\nNEEDS_REVIEW：复杂方案须先取得第二意见。涉及架构取舍、跨仓或跨服务、数据迁移、"
@@ -719,9 +793,12 @@ def run_child(job, state, argv, worktree, recovery_note=""):
             "收到第二意见后逐项回应，有影响实施的分歧时返回 NEEDS_REVIEW 或 NEEDS_INPUT。"
             f"\n{intent} 调度器负责派发实施和咨询任务。下面是本任务本轮输入。\n\n" + prompt
         )
-    elif is_agy and not state.get("review_of"):
+    elif is_agy and not state.get("review_of") and state["read_only"]:
         prompt = ("你是独立的只读分析 Agent。按目标项目规则收集证据，交回结论、依据和未验证项。"
                   "项目和配置的写入、派活及交付由总控安排。若工具受限，说明缺少的证据。\n\n" + prompt)
+    if state.get("attachments"):
+        prompt += ("\n\n## 用户提供的图片附件\n请直接读取以下已交接的本机图片副本，使用此路径代替原临时路径。\n"
+                   + "\n".join(state["attachments"]))
     if is_agy:
         prompt = json.dumps({"event": "user", "message": {
             "content": [{"type": "text", "text": prompt}],
@@ -883,8 +960,14 @@ def run_with_recovery(job, folder, state):
                 argv, worktree = agy_command(state)
             elif state.get("purpose") == "requirement":
                 argv, worktree = claude_owner_command(state, resume_session)
+            elif state.get("prepared_from") and not state["read_only"]:
+                argv, worktree = claude_implementation_command(state, resume_session)
             else:
                 argv, worktree = claude_command(state["host"]), ROOT
+                if state.get("attachments") and state["host"] == "local":
+                    argv[argv.index("--tools") + 1] = "Read,Glob,Grep"
+                    worktree = Path(state["run_dir"]) / "attachments"
+                    argv += ["--restricted", "--permission-mode", "plan"]
         except (OSError, ValueError) as exc:
             outcome = {"status": "failed", "error": str(exc)}
         else:
@@ -912,7 +995,7 @@ def run_with_recovery(job, folder, state):
                    worktree=str(ROOT / "worktrees" / state["id"]),
                    recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
             recovery_note = f"本机 {reviewer} 未取得有效评议。你是独立只读备选审查人，请核对材料及仓库并给出结论与依据。"
-        elif state["backend"] == "claude" and state.get("purpose") != "requirement" and outcome.get("failure_kind") == "claude_tool_text":
+        elif state["backend"] == "claude" and state.get("purpose") != "requirement" and state.get("read_only", True) and outcome.get("failure_kind") == "claude_tool_text":
             reason = outcome["error"]
             path = archive_attempt(folder, state, outcome, attempt)
             update(job, state, recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
@@ -1008,6 +1091,8 @@ def positive_integer(value):
 
 
 def add_task_input(parser, *, pending=False):
+    parser.allow_abbrev = False
+    parser.add_argument("--attachment", action="append", default=[], metavar="PATH", help="交接本机用户图片（可重复）")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("-f", "--file", help="Markdown 任务书")
     group.add_argument("--text", help="直接传入用户原话或交接材料")
@@ -1064,8 +1149,8 @@ def record_delivery(args):
             if read_state(directory)["status"] != "done" or pending_notes(directory):
                 raise ValueError("任务仍有待执行或待处理内容")
         state = read_state(job)
-        if state["backend"] != "codex" or state["read_only"] or not storage.managed_worktree(ROOT, state):
-            raise ValueError("只能登记原 Codex 实施工作区的交付闭环")
+        if state["backend"] not in IMPLEMENTERS or state["read_only"] or not storage.managed_worktree(ROOT, state):
+            raise ValueError("只能登记原实施工作区的交付闭环")
         if owner_job != job and (state.get("prepared_from") != args.id
                                 or state.get("prepared_round") != read_state(owner_job).get("round", 1)):
             raise ValueError("实施任务与原需求当前轮次不一致")
@@ -1256,9 +1341,10 @@ def main():
     review.add_argument("--host", choices=("local", *CLAUDE_HOSTS), default="local")
     review.add_argument("--timeout", type=positive_integer, default=900)
     review.add_argument("--wait", action="store_true", help="提交后等待第二意见")
-    dispatch = sub.add_parser("implement", help="按需求任务 ID 把负责人的任务书交给 Codex")
+    dispatch = sub.add_parser("implement", help="按需求任务 ID 把负责人的任务书交给本机实施 Agent")
     dispatch.add_argument("id")
-    dispatch.add_argument("--continue-delivery", action="store_true", help="在已有原 Codex 会话续接同一轮未完成的交付")
+    dispatch.add_argument("--backend", choices=IMPLEMENTERS, help="指定实施 Agent，默认 Codex；已有任务默认沿用原 Agent")
+    dispatch.add_argument("--continue-delivery", action="store_true", help="在已有原实施会话续接同一轮未完成的交付")
     dispatch.add_argument("--delivery-note", help="原任务交付阶段的补充证据或状态")
     dispatch.add_argument("--adopt-branch", help="登记原实施工作区当前的个人任务分支")
     dispatch.add_argument("--timeout", type=positive_integer, help="覆盖实施超时秒数")

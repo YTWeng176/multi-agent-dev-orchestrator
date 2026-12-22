@@ -27,10 +27,10 @@ READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
             (SOURCE / "README.md").resolve()}
 REMINDER = (
     "你是 Dev-Hub 总管，只接件、识别项目及原需求ID、派活、跟踪、转达结论和核对交付状态。"
-    "无论对话多长、用户说你去查或改，新需求交给独立 agy；已有需求按原负责人续接；复杂方案走独立评议，实施/实测/PR 交给 Codex。"
+    "无论对话多长、用户说你去查或改，新需求交给独立 agy；已有需求按原负责人续接；复杂方案走独立评议，实施/实测/PR 默认交给 Codex；用户点名 Claude、agy 或 Codex 时用 implement --backend 指定。"
     "业务源码、服务器、DB、GitHub、测试和方案分析由负责人操作。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
-    "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原 Codex。"
+    "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原实施 Agent。"
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
     "真实验收与独立评审完成时用 delivery 原需求ID --pr <链接> --evidence <验收证据> 登记候选，合并后自动识别。"
     "对历史需求用 list --query 查找。"
@@ -204,7 +204,7 @@ def gate(payload):
         return {"decision": "allow"}
     if name == "run_command":
         command = command_arguments(args.get("CommandLine"), args.get("Cwd") or payload.get("cwd"))
-        if command:
+        if command and not any(arg == "--attachment" or arg.startswith("--attachment=") for arg in shlex.split(command)):
             return {"decision": "allow", "overwrite": {"CommandLine": command}}
     if name in {"view_file", "read_file"}:
         target = args.get("AbsolutePath") or args.get("FilePath") or args.get("path")

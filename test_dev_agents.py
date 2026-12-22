@@ -838,6 +838,44 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(result["pr_reviewer"], "agy")
         self.assertEqual(result["prepared_from"], plan["id"])
 
+    def test_select_and_switch_implementation_backend(self):
+        plan = self.prepare("READY\n实现任务书")
+        self.fake("claude", """
+            import json, pathlib, sys
+            assert sys.argv[sys.argv.index("--permission-mode") + 1] == "acceptEdits"
+            assert "端到端验收" in sys.stdin.read()
+            path = pathlib.Path("worker.txt")
+            if "--resume" in sys.argv:
+                assert sys.argv[sys.argv.index("--resume") + 1] == "fixture-implementation-claude"
+                assert path.read_text() == "agy"
+            path.write_text("claude")
+            print(json.dumps({"type":"result","result":"已实施","session_id":"fixture-implementation-claude","is_error":False}))
+        """)
+        self.fake("agy", """
+            import json, pathlib, sys
+            assert sys.argv[sys.argv.index("--mode") + 1] == "accept-edits"
+            input_text = json.load(sys.stdin)["message"]["content"][0]["text"]
+            assert "端到端验收" in input_text
+            path = pathlib.Path("worker.txt")
+            assert path.read_text() == "claude"
+            path.write_text("agy")
+            print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-implementation-agy","response":"已实施"}}))
+        """)
+        first = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
+        self.assertEqual(first["backend"], "claude")
+        self.assertEqual(first["pr_reviewer"], "agy")
+        unchanged = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(unchanged["session_id"], first["session_id"])
+        second = json.loads(self.cli("implement", plan["id"], "--backend", "agy", "--wait"))
+        self.assertEqual(second["backend"], "agy")
+        self.assertEqual(second["pr_reviewer"], "claude")
+        third = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
+        for state in (second, third):
+            for key in ("id", "worktree", "branch"):
+                self.assertEqual(state[key], first[key])
+        self.assertEqual(third["session_id"], first["session_id"])
+        self.assertEqual(third["implementation_sessions"]["agy"], second["session_id"])
+
     def test_claude_controller_launches_with_high_effort(self):
         import runpy
         from unittest.mock import patch
@@ -888,6 +926,71 @@ class DevAgentsTest(unittest.TestCase):
             for path in (foreign, arbitrary, link, current / "missing.output"):
                 self.assertEqual(hook.gate(event(path))["hookSpecificOutput"]["permissionDecision"], "deny")
                 self.assertEqual(hook.permission_request(event(path))["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
+    def test_claude_controller_hands_off_only_human_images(self):
+        import uuid
+        import shlex
+        import claude_controller_hook as hook
+        from unittest.mock import patch
+
+        session = str(uuid.uuid4())
+        transcript = self.root / (session + ".jsonl")
+        image = self.root / "pasted image.png"
+        image.write_bytes(b"synthetic image")
+        foreign = self.root / "other.png"
+        foreign.write_bytes(b"unrelated")
+        def record(path, origin, session_id=session):
+            return {"type": "user", "sessionId": session_id, "origin": {"kind": origin},
+                    "message": {"role": "user", "content": str(path)}}
+        transcript.write_text("\n".join(map(json.dumps, [
+            record(image, "human"), record(foreign, "tool"), record(foreign, "human", str(uuid.uuid4()))
+        ])))
+        def event(name, args):
+            return {"tool_name": name, "tool_input": args, "session_id": session,
+                    "transcript_path": str(transcript)}
+        with patch.object(hook, "WORKSPACE", self.workspace):
+            result = hook.gate(event("Read", {"file_path": str(image)}))["hookSpecificOutput"]
+            self.assertEqual(result["permissionDecision"], "allow")
+            copied = pathlib.Path(result["updatedInput"]["file_path"])
+            self.assertEqual(copied.read_bytes(), image.read_bytes())
+            self.assertTrue(copied.is_relative_to(self.workspace))
+            self.assertEqual(hook.gate(event("Read", {"file_path": str(foreign)}))["hookSpecificOutput"]["permissionDecision"], "deny")
+            action = shlex.join(["dev-agents", "prepare", "截图调查", "--text", str(image), "--wait"])
+            result = hook.gate(event("Bash", {"command": action}))["hookSpecificOutput"]
+            self.assertEqual(result["permissionDecision"], "allow")
+            self.assertEqual(shlex.split(result["updatedInput"]["command"])[-2:], ["--attachment", str(copied)])
+            bad = shlex.join(["dev-agents", "prepare", "截图调查", "--text", "调查", "--attachment", str(foreign)])
+            self.assertEqual(hook.gate(event("Bash", {"command": bad}))["hookSpecificOutput"]["permissionDecision"], "deny")
+            image.unlink()
+            self.assertEqual(hook.gate(event("Read", {"file_path": str(image)}))["hookSpecificOutput"]["permissionDecision"], "allow")
+
+    def test_attachment_continues_original_owner_and_pending_round(self):
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
+        self.fake("claude", """
+            import json, pathlib, sys
+            folder = pathlib.Path(sys.argv[sys.argv.index("--add-dir") + 1])
+            prompt = sys.stdin.read()
+            assert folder.name == "attachments"
+            assert all(str(path) in prompt for path in folder.glob("*.png"))
+            print(json.dumps([{"type":"result","result":"ANALYSIS\\n已读取附件",
+                               "session_id":"fixture-claude-owner","is_error":False}]))
+        """)
+        image = self.root / "first.png"
+        image.write_bytes(b"first")
+        next_image = self.root / "second.png"
+        next_image.write_bytes(b"second")
+        plan = json.loads(self.cli("prepare", "图片需求", "--text", "核对截图", "--analysis-only",
+                                   "--attachment", str(image), "--wait"))
+        self.assertEqual(len(plan["attachments"]), 1)
+        self.assertEqual(pathlib.Path(plan["attachments"][0]).read_bytes(), b"first")
+        self.assertFalse(list(pathlib.Path(plan["worktree"]).glob("*.png")))
+        image.unlink()
+        self.cli("defer", plan["id"], "--text", "补充图片", "--attachment", str(next_image))
+        next_image.unlink()
+        later = json.loads(self.cli("resume", plan["id"], "--pending", "--wait"))
+        self.assertEqual(later["session_id"], plan["session_id"])
+        self.assertEqual(later["worktree"], plan["worktree"])
+        self.assertEqual({pathlib.Path(path).read_bytes() for path in later["attachments"]}, {b"first", b"second"})
 
     def test_claude_permission_request_reuses_controller_allowlist(self):
         import claude_controller_hook as hook

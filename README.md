@@ -1,6 +1,6 @@
 # Multi-Agent Dev Orchestrator
 
-用 agy 或 Claude 总管管理多个开发项目。默认 agy 总管派独立 agy 负责需求、本机 Claude 交叉评议；Claude 总管派独立 Claude 负责需求、agy 交叉评议。Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy/Claude Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
+用 agy 或 Claude 总管管理多个开发项目。默认 agy 总管派独立 agy 负责需求、本机 Claude 交叉评议；Claude 总管派独立 Claude 负责需求、agy 交叉评议。默认 Codex 负责实施、测试和交付，也可按任务选择本机 Claude 或 agy。整个系统由 Python 调度器、原生 agy/Claude Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
 
 ## 工作流程
 
@@ -10,7 +10,7 @@ flowchart TD
     B --> C{"复杂方案？"}
     C -->|是| D["另一模型 / 只读 Codex 评议"]
     D --> B
-    C -->|方案就绪且已授权| E["Codex 独立 worktree"]
+    C -->|方案就绪且已授权| E["实施 Agent 独立 worktree"]
     E --> F["实际验收与 PR"]
     F --> A
     A -->|追加同一需求| B
@@ -55,8 +55,8 @@ python3 install.py
 | `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。方案评议回执可使用 `--consultation <评议任务ID>`。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
-| `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给 Codex，续接时复用原 Codex 会话和 worktree。 |
-| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原 Codex 会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
+| `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给实施 Agent（默认 Codex）。使用 `--backend claude` 或 `--backend agy` 选择执行者；续接默认使用原执行者、会话和 worktree。显式更换执行者仍保留原任务工作区与各执行者会话。 |
+| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原实施会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
 | `dev-agents list --query <关键词>` | 在历史任务、任务书和结果中找到原负责人。 |
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
@@ -67,7 +67,7 @@ python3 install.py
 | `dev-agents delivery <需求ID> --pr <PR链接> --evidence <验收记录>` | 登记已经验收并评审通过的候选，后台维护自动追踪合并状态。 |
 | `dev-agents close <需求ID> --pr <已合并PR链接> --evidence <验收记录>` | 核对实际已合并提交，登记完整交付闭环。 |
 
-任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
+任务书支持 `--text` 与 `-f` 两种输入。Claude 总管可直接读取用户在当前会话提供的截图，并随 `prepare`、`resume` 或 `defer` 使用 `--attachment /absolute/path/screenshot.png` 自动交接（支持多个附件）。副本保存在本机任务目录，续接和本机方案评议、实施继续使用原附件，业务 worktree 不纳入截图。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
 
@@ -113,6 +113,8 @@ dev-agents run-heavy -- python3 package.py
 任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。项目索引由工作台单独保留。
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
+
+Claude 实施采用本机 Claude Code 的 `acceptEdits` 权限模式，agy 实施采用 `accept-edits` 模式。Claude 实施入口预先许可常见编译、测试、Git 和 PR 命令；两者保留本机及项目已有的工具限制和其他权限要求。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
 
 Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用 `read-only`。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 
