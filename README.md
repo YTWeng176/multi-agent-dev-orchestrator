@@ -1,6 +1,6 @@
 # Multi-Agent Dev Orchestrator
 
-用 agy 或 Claude 总管管理多个开发项目。默认 agy 总管派独立 agy 负责需求、本机 Claude 交叉评议；Claude 总管派独立 Claude 负责需求、agy 交叉评议。Codex 负责实施、测试和交付。整个系统由 Python 调度器、原生 agy/Claude Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
+用 agy 或 Claude 总管管理多个开发项目。默认 agy 总管派独立 agy 负责需求、本机 Claude 交叉评议；Claude 总管派独立 Claude 负责需求、agy 交叉评议。默认 Codex 负责实施、测试和交付，也可按任务选择本机 Claude 或 agy。整个系统由 Python 调度器、原生 agy/Claude Hook 和 Markdown 规则组成，任务记录保存在本机。命令入口为 `dev-agents`。
 
 ## 工作流程
 
@@ -10,7 +10,7 @@ flowchart TD
     B --> C{"复杂方案？"}
     C -->|是| D["另一模型 / 只读 Codex 评议"]
     D --> B
-    C -->|方案就绪且已授权| E["Codex 独立 worktree"]
+    C -->|方案就绪且已授权| E["实施 Agent 独立 worktree"]
     E --> F["实际验收与 PR"]
     F --> A
     A -->|追加同一需求| B
@@ -38,7 +38,7 @@ python3 install.py
 
 安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
-运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过受限文件工具查证固定源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
+运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求由独立 Claude Sonnet High 负责，复杂方案由 agy 交叉评议。Claude 需求负责人通过只读文件工具查证任务相关源码，需查询实时数据库、服务等运行证据时，由独立 agy 补证并交回原 Claude 会话。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
@@ -55,8 +55,8 @@ python3 install.py
 | `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。方案评议回执可使用 `--consultation <评议任务ID>`。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
-| `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给 Codex，续接时复用原 Codex 会话和 worktree。 |
-| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原 Codex 会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
+| `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给实施 Agent（默认 Codex）。使用 `--backend claude` 或 `--backend agy` 选择执行者；续接默认使用原执行者、会话和 worktree。显式更换执行者仍保留原任务工作区与各执行者会话。 |
+| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原实施会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
 | `dev-agents list --query <关键词>` | 在历史任务、任务书和结果中找到原负责人。 |
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
@@ -67,9 +67,11 @@ python3 install.py
 | `dev-agents delivery <需求ID> --pr <PR链接> --evidence <验收记录>` | 登记已经验收并评审通过的候选，后台维护自动追踪合并状态。 |
 | `dev-agents close <需求ID> --pr <已合并PR链接> --evidence <验收记录>` | 核对实际已合并提交，登记完整交付闭环。 |
 
-任务书支持 `--text` 与 `-f` 两种输入。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
+任务书支持 `--text` 与 `-f` 两种输入。Claude 总管可直接读取用户在当前会话提供的截图，并随 `prepare`、`resume` 或 `defer` 使用 `--attachment /absolute/path/screenshot.png` 自动交接（支持多个附件）。副本保存在本机任务目录，续接和本机方案评议、实施继续使用原附件，业务 worktree 不纳入截图。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
+
+可在本机 settings.json 配置 `default_repo`（目标仓库路径）和 `default_project_name`（对话名称）。总管收到未指明项目的需求时使用该仓库；例如先运行 `dev-agents list --issue 123` 查找既有需求，再运行 `dev-agents prepare "处理 Issue 123" --issue 123 --text "处理 issue123" --wait`。调度器从 GitHub 查询该仓库 Issue 正文并交给负责人，独立保留用户原始授权，供后续方案交接及实施时核对。显式 `--repo` 覆盖默认仓库。
 
 总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
 
@@ -114,9 +116,11 @@ dev-agents run-heavy -- python3 package.py
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 
+Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管使用调度 Hook 与明确工具清单，权限校验异常或超时返回阻断；需求负责人保留只读工具清单。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施采用 `accept-edits` 模式。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
+
 Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用 `read-only`。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 
-调度器在 `codex exec` 和 `codex exec resume` 各自的子命令中显式设置审批策略，避免 CLI 版本差异导致后台任务仍需人工审批。实施轮次正常退出却没有工具执行事件时，调度器自动续接原 Codex 会话与 worktree，每轮最多恢复两次。人工审批警告、缺少结束事件等需先核对的异常保留失败状态和现场。方案评议要求明确结论及依据，兼容 `APPROVED` 与 `AGREE`；本机 Claude 直接收到当前草案正文，评议失败或输出未执行的工具调用时自动切换独立只读 Codex；独立纯文本咨询遇到未执行的工具调用时重新请求有效文字结论。无效的 Codex 评议也可在原只读会话自动修正。原任务 ID、方案轮次与失效尝试的日志保留，`status` 中的 `recovery` 记录恢复原因及日志路径，历史尝试日志随任务保留策略压缩。
+调度器在 `codex exec` 和 `codex exec resume` 各自的子命令中显式设置审批策略，避免 CLI 版本差异导致后台任务仍需人工审批。实施轮次正常退出却没有工具执行回执时，调度器自动续接原实施会话与 worktree，每轮最多恢复两次。人工审批警告、缺少结束事件等需先核对的异常保留失败状态和现场。方案评议要求明确结论及依据，兼容 `APPROVED` 与 `AGREE`；本机 Claude 直接收到当前草案正文，评议失败或输出未执行的工具调用时自动切换独立只读 Codex；独立纯文本咨询遇到未执行的工具调用时重新请求有效文字结论。无效的 Codex 评议也可在原只读会话自动修正。原任务 ID、方案轮次与失效尝试的日志保留，`status` 中的 `recovery` 记录恢复原因及日志路径，历史尝试日志随任务保留策略压缩。
 
 ## 开发与测试
 

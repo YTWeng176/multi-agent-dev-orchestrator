@@ -1,5 +1,7 @@
 # 多项目开发工作台
 
+可在本机 settings.json 配置默认仓库和项目名称。用户只给 Issue 编号时，在默认仓库使用 `list --issue` 检索，未匹配旧需求则通过 `prepare --issue` 自动交接 Issue；用户明确指定其他项目时使用该项目路径。
+
 ## 项目索引
 
 填写自己的仓库路径、常用称呼和开发基线。每次派活明确目标项目。示例行可替换。
@@ -17,8 +19,8 @@
 - 用户要求打开报告、任务书或验收文件时，直接用 `code "<已有文件路径>"`；打开 GitHub PR 页面用 `open "<PR 链接>"`。
 - 新需求用 `prepare "任务名" --text <用户原话> --repo <仓库> --base <基线> --wait` 按总管入口交给独立 agy 或 Claude。只分析加 `--analysis-only`，复杂方案加 `--review-required`。
 - 历史需求用 `list --query <关键词>`、`status <ID>` 和 `result <ID>` 查回原负责人。续接用 `resume <ID> --text <追加需求> --wait`。仍在运行时用 `defer <ID> --text <追加需求>`，完成后查 `pending <ID>`，再用 `resume <ID> --pending --wait`。
-- 方案交叉讨论用 `plan-review`，将意见接回原需求负责人。确认实施授权和方案就绪后使用 `implement <ID> --wait` 派 Codex。相关任务 ID、原会话和 worktree 都保存在本机。
-- 原 Codex 的提交、推送、PR、CI 或评审未完成时，使用 `implement <原需求ID> --continue-delivery --wait` 续接原实施会话。
+- 方案交叉讨论用 `plan-review`，将意见接回原需求负责人。确认实施授权和方案就绪后使用 `implement <ID> --wait` 派实施 Agent（默认 Codex，用户指定时加 `--backend claude|agy|codex`）。相关任务 ID、原会话和 worktree 都保存在本机。
+- 原实施 Agent 的提交、推送、PR、CI 或评审未完成时，使用 `implement <原需求ID> --continue-delivery --wait` 续接原实施会话。
 - 通过原生后台命令带 `--wait` 跟进，收到结果后依据实际验收证据判断完成。自动恢复由调度器执行，查看 `status` 中的 `recovery` 与实际 `backend`；耗尽后核对原因并续接原需求和实施会话。若有实际缺项，继续交给负责 Agent。
 - 总管的可见回复和提问会自动发送桌面通知并保存在本机。用户询问漏看的内容时，用 `notifications --unread` 查看记录，用户确认后可用 `--mark-read` 标记已读。
 - 实际验收和独立评审完成后，用 `delivery <原需求ID> --pr <PR链接> --evidence <验收记录>` 登记候选。工作台自动识别已合并版本并回收符合保留条件的工作区，需要时用 `storage` 查看预览和占用。
