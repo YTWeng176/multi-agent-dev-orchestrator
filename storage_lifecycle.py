@@ -115,7 +115,7 @@ def archive_details(root, state, git, check_worktree, merged_pr=None, unchanged_
         if not verified_merge:
             raise ValueError("历史 PR 与当前候选提交不一致")
         details["merged_pr"] = {"url": merged_pr["url"], "head": head, "merged_head": merged_pr["headRefOid"],
-                                "merged_at": merged_pr["mergedAt"]}
+                                "merged_at": merged_pr["mergedAt"], "base_branch": merged_pr.get("baseRefName")}
     return details
 
 

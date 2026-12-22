@@ -1449,6 +1449,7 @@ class DevAgentsTest(unittest.TestCase):
     def test_storage_discovers_merged_history_and_unchanged_base(self):
         from datetime import datetime, timedelta, timezone
         self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         merged = self.start("历史已合并", "原代码", "--wait")
         unchanged = self.start("无新增提交", "分析任务", "--wait")
         dirty = self.start("尚有修改", "保留修改", "--wait")
@@ -1465,8 +1466,11 @@ class DevAgentsTest(unittest.TestCase):
             task["updated_at"] = age
             pathlib.Path(task["run_dir"], "state.json").write_text(json.dumps(task))
         pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": merged["branch"],
-              "headRefOid": head, "url": "https://github.com/example/project/pull/42"}
-        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == {merged['branch']!r} else []))\n")
+              "headRefOid": head, "baseRefName": "main", "url": "https://github.com/example/project/pull/42"}
+        other_head = subprocess.check_output([GIT, "-C", unmerged["worktree"], "rev-parse", "HEAD"], text=True).strip()
+        wrong_target = dict(pr, number=43, headRefName=unmerged["branch"], headRefOid=other_head,
+                            baseRefName="temporary-stack", url="https://github.com/example/project/pull/43")
+        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == {merged['branch']!r} else [{wrong_target!r}]))\n")
         preview = json.loads(self.cli("storage"))
         self.assertEqual(set(preview["historical_merge_candidates"]), {merged["id"]})
         self.assertEqual(set(preview["unchanged_base_candidates"]), {unchanged["id"]})

@@ -1348,7 +1348,7 @@ def record_delivery(args):
 
 def query_merged_prs(slug, branch=None):
     args = [binary("gh"), "pr", "list", "--repo", slug, "--state", "merged", "--limit", "500",
-            "--json", "number,state,mergedAt,headRefName,headRefOid,url"]
+            "--json", "number,state,mergedAt,headRefName,headRefOid,baseRefName,url"]
     if branch:
         args += ["--head", branch]
     response = subprocess.run(args, capture_output=True, text=True, timeout=90)
@@ -1360,11 +1360,36 @@ def query_merged_prs(slug, branch=None):
     return [pr for pr in records if isinstance(pr, dict) and pr.get("state") == "MERGED" and pr.get("mergedAt")
             and isinstance(pr.get("number"), int)
             and isinstance(pr.get("headRefName"), str)
+            and isinstance(pr.get("baseRefName"), str)
             and re.fullmatch(r"[0-9a-f]{40}", pr.get("headRefOid") or "")
             and (pr.get("url") or "").casefold() == f"https://github.com/{slug}/pull/{pr['number']}".casefold()]
 
 
-def historical_merged_pr(repo, head, branch, cache):
+def historical_target_branches(repo, state):
+    base = state.get("base") or ""
+    explicit = next((base[len(prefix):] for prefix in ("refs/remotes/origin/", "origin/")
+                     if base.startswith(prefix)), "")
+    if explicit:
+        candidates = {explicit}
+    else:
+        default = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", missing_ok=True)
+        candidates = {"dev", "main", "master"}
+        if default.startswith("origin/"):
+            candidates.add(default[len("origin/"):])
+    targets = set()
+    for target in candidates:
+        try:
+            ref = f"refs/remotes/origin/{target}"
+            if git(repo, "merge-base", state["base_commit"], ref, missing_ok=True) == state["base_commit"]:
+                targets.add(target)
+        except ValueError:
+            continue
+    return targets
+
+
+def historical_merged_pr(repo, head, branch, cache, targets):
+    if not targets:
+        return None
     if repo not in cache:
         try:
             slug = github_repo_slug(repo)
@@ -1375,12 +1400,14 @@ def historical_merged_pr(repo, head, branch, cache):
     if isinstance(value, Exception):
         raise ValueError(str(value))
     slug, prs = value
+    prs = [pr for pr in prs if pr["baseRefName"] in targets]
     exact = next((pr for pr in prs if pr["headRefOid"] == head), None)
     if exact:
         return exact
     candidates = [pr for pr in prs if pr["headRefName"] == branch]
     if not candidates and branch:
-        candidates = [pr for pr in query_merged_prs(slug, branch) if pr["headRefName"] == branch]
+        candidates = [pr for pr in query_merged_prs(slug, branch)
+                      if pr["headRefName"] == branch and pr["baseRefName"] in targets]
     for pr in candidates:
         try:
             if git(repo, "merge-base", head, pr["headRefOid"], missing_ok=True) == head:
@@ -1400,7 +1427,8 @@ def idle_implementation_proof(state, cache):
     head = git(worktree, "rev-parse", "HEAD")
     if head == state.get("base_commit"):
         return True, None
-    return False, historical_merged_pr(str(repo), head, state["branch"], cache)
+    return False, historical_merged_pr(str(repo), head, state["branch"], cache,
+                                       historical_target_branches(repo, state))
 
 
 def maintenance(args):
