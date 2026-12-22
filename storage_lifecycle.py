@@ -21,7 +21,20 @@ def policy():
         "closed_hours": max(1, int(configured.get("closed_hours", 24))),
         "log_days": max(1, int(configured.get("log_days", 7))),
         "notification_days": max(1, int(configured.get("notification_days", 30))),
+        "low_disk_gib": max(1, int(configured.get("low_disk_gib", 20))),
+        "low_disk_snapshot_hours": max(1, int(configured.get("low_disk_snapshot_hours", 2))),
     }
+
+
+def low_disk(root):
+    try:
+        return shutil.disk_usage(root).free < policy()["low_disk_gib"] * 1024 ** 3
+    except OSError:
+        return False
+
+
+def maintenance_interval(root):
+    return 3600 if low_disk(root) else 86400
 
 
 def age_hours(value):
@@ -68,7 +81,7 @@ def ignored_entries(worktree, git):
     return [str(path) for path in selected]
 
 
-def archive_details(root, state, git, check_worktree, merged_pr=None):
+def archive_details(root, state, git, check_worktree, merged_pr=None, unchanged_base=False):
     if not managed_worktree(root, state):
         raise ValueError("工作区路径缺失或不属于本任务")
     repo, worktree = Path(state["repo"]), Path(state["worktree"])
@@ -82,11 +95,13 @@ def archive_details(root, state, git, check_worktree, merged_pr=None):
         if not verified_merge and merged_pr.get("headRefName") == branch and merged_head:
             # 历史本地分支可能落后于同一已合并 PR，确认旧快照已包含在合并候选中。
             verified_merge = git(worktree, "merge-base", head, merged_head, missing_ok=True) == head
+    if unchanged_base and head != state.get("base_commit"):
+        raise ValueError("无新增提交的回收依据已变化")
     if state["read_only"] and branch:
         raise ValueError("只读快照已切换到分支")
     if not state["read_only"]:
         closed = state.get("delivery_closed") or {}
-        if not verified_merge and (closed.get("head") != head or closed.get("round") != state.get("round", 1)):
+        if not verified_merge and not unchanged_base and (closed.get("head") != head or closed.get("round") != state.get("round", 1)):
             raise ValueError("没有当前候选的交付闭环记录")
         if branch != state.get("branch"):
             raise ValueError("原工作区分支已变更")
@@ -94,6 +109,8 @@ def archive_details(root, state, git, check_worktree, merged_pr=None):
     preserve = paths == [".artifacts"] and (worktree / ".artifacts").is_dir() and not (worktree / ".artifacts").is_symlink()
     details = {"head": head, "branch": branch, "ref": f"refs/dev-agents/archives/{state['id']}",
                "artifacts": preserve, "ignored_paths": [] if preserve else paths}
+    if unchanged_base:
+        details["unchanged_base"] = True
     if merged_pr:
         if not verified_merge:
             raise ValueError("历史 PR 与当前候选提交不一致")
@@ -232,7 +249,7 @@ def scheduled_maintenance():
         return
     marker = STATE_DIR / "storage-maintenance.json"
     try:
-        if time.time() - marker.stat().st_mtime < 86400:
+        if time.time() - marker.stat().st_mtime < maintenance_interval(STATE_DIR):
             return
     except FileNotFoundError:
         pass

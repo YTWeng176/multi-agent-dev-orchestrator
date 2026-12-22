@@ -14,6 +14,8 @@
   "storage_retention": {
     "automatic": true,
     "snapshot_hours": 24,
+    "low_disk_gib": 20,
+    "low_disk_snapshot_hours": 2,
     "closed_hours": 24,
     "log_days": 7,
     "notification_days": 30

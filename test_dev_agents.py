@@ -1446,6 +1446,64 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(followup["worktree"], plan["worktree"])
         self.assertEqual((worktree / ".artifacts/evidence.txt").read_text(), "验收证据")
 
+    def test_storage_discovers_merged_history_and_unchanged_base(self):
+        from datetime import datetime, timedelta, timezone
+        self.git("remote", "add", "origin", "https://github.com/example/project.git")
+        merged = self.start("历史已合并", "原代码", "--wait")
+        unchanged = self.start("无新增提交", "分析任务", "--wait")
+        dirty = self.start("尚有修改", "保留修改", "--wait")
+        unmerged = self.start("尚未合并", "保留分支", "--wait")
+        for task in (merged, unmerged):
+            path = pathlib.Path(task["worktree"])
+            subprocess.run([GIT, "-C", str(path), "add", "worker.txt"], check=True)
+            subprocess.run([GIT, "-C", str(path), "-c", "commit.gpgsign=false", "commit", "-m", "fixture"],
+                           check=True, capture_output=True)
+        pathlib.Path(unchanged["worktree"], "worker.txt").unlink()
+        head = subprocess.check_output([GIT, "-C", merged["worktree"], "rev-parse", "HEAD"], text=True).strip()
+        age = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        for task in (merged, unchanged, dirty, unmerged):
+            task["updated_at"] = age
+            pathlib.Path(task["run_dir"], "state.json").write_text(json.dumps(task))
+        pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": merged["branch"],
+              "headRefOid": head, "url": "https://github.com/example/project/pull/42"}
+        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == {merged['branch']!r} else []))\n")
+        preview = json.loads(self.cli("storage"))
+        self.assertEqual(set(preview["historical_merge_candidates"]), {merged["id"]})
+        self.assertEqual(set(preview["unchanged_base_candidates"]), {unchanged["id"]})
+        self.assertEqual(set(preview["archive_candidates"]), {merged["id"], unchanged["id"]})
+        report = json.loads(self.cli("storage", "--apply"))
+        self.assertEqual(set(report["archived"]), {merged["id"], unchanged["id"]})
+        self.assertTrue(pathlib.Path(dirty["worktree"]).is_dir())
+        self.assertTrue(pathlib.Path(unmerged["worktree"]).is_dir())
+        state = json.loads(pathlib.Path(merged["run_dir"], "state.json").read_text())
+        self.assertNotIn("delivery_closed", state)
+        self.assertEqual(state["worktree_archive"]["merged_pr"]["url"], pr["url"])
+        state = json.loads(pathlib.Path(unchanged["run_dir"], "state.json").read_text())
+        self.assertTrue(state["worktree_archive"]["unchanged_base"])
+        self.assertFalse(pathlib.Path(unchanged["worktree"]).exists())
+        import runpy
+        module = runpy.run_path(str(SCRIPT), run_name="restore_unchanged_fixture")
+        module["storage"].restore_worktree(pathlib.Path(unchanged["run_dir"]), state, module["git"],
+                                           module["check_worktree"], module["write_state"])
+        restored = pathlib.Path(unchanged["worktree"])
+        self.assertTrue(restored.is_dir())
+        self.assertEqual(module["git"](restored, "rev-parse", "HEAD"), unchanged["base_commit"])
+        self.assertEqual(module["git"](restored, "symbolic-ref", "--short", "HEAD"), unchanged["branch"])
+
+    def test_storage_low_disk_shortens_only_read_only_snapshot_retention(self):
+        from datetime import datetime, timedelta, timezone
+        config_path = self.config / "settings.json"
+        config = json.loads(config_path.read_text())
+        config["storage_retention"].update(low_disk_gib=1000000, low_disk_snapshot_hours=2, snapshot_hours=24)
+        config_path.write_text(json.dumps(config))
+        plan = self.prepare("ANALYSIS\n只读结果", "--analysis-only")
+        plan["updated_at"] = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        pathlib.Path(plan["run_dir"], "state.json").write_text(json.dumps(plan))
+        preview = json.loads(self.cli("storage"))
+        self.assertTrue(preview["low_disk"])
+        self.assertEqual(preview["effective_snapshot_hours"], 2)
+        self.assertIn(plan["id"], preview["archive_candidates"])
+
     def test_storage_requires_merged_delivery_for_writable_worktree(self):
         from datetime import datetime, timedelta, timezone
         first = self.start("实施", "原代码", "--wait")
