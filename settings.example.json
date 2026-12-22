@@ -1,5 +1,7 @@
 {
   "workspace": "~/Dev-Hub",
+  "default_repo": "",
+  "default_project_name": "",
   "controller_model": "gemini-4-neon-medium",
   "claude_controller_model": "sonnet",
   "claude_controller_effort": "high",
