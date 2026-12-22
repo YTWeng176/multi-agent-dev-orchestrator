@@ -200,11 +200,10 @@ def main():
             sys.exit(2)
     elif event in {'UserPromptSubmit', 'SessionStart'}:
         result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context()}}
-        if event == 'SessionStart':
-            try:
-                storage_lifecycle.scheduled_maintenance()
-            except Exception:
-                pass
+        try:
+            storage_lifecycle.scheduled_maintenance()
+        except Exception:
+            pass
     elif event == 'Stop':
         try:
             record_stop(payload)

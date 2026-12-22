@@ -291,13 +291,17 @@ def selected_repo(repo=None):
     return "."
 
 
-def github_issue(repo, number):
+def github_repo_slug(repo):
     remote = git(repo, "remote", "get-url", "origin")
     match = re.fullmatch(
         r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)([^/]+/[^/]+?)(?:\.git)?", remote, re.I)
     if not match or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", match.group(1)):
         raise ValueError("目标仓库 origin 不是可识别的 GitHub 仓库")
-    slug = match.group(1)
+    return match.group(1)
+
+
+def github_issue(repo, number):
+    slug = github_repo_slug(repo)
     query = subprocess.run([binary("gh"), "issue", "view", str(number), "--repo", slug,
                             "--json", "number,title,state,url,body"], capture_output=True, text=True, timeout=60)
     if query.returncode:
@@ -1342,6 +1346,91 @@ def record_delivery(args):
         return {"id": state["id"], "delivery_verified": verified, "delivery_closed": closed}
 
 
+def query_merged_prs(slug, branch=None):
+    args = [binary("gh"), "pr", "list", "--repo", slug, "--state", "merged", "--limit", "500",
+            "--json", "number,state,mergedAt,headRefName,headRefOid,baseRefName,url"]
+    if branch:
+        args += ["--head", branch]
+    response = subprocess.run(args, capture_output=True, text=True, timeout=90)
+    if response.returncode:
+        raise ValueError(f"历史 PR 查询失败：{response.stderr.strip()}")
+    records = json.loads(response.stdout)
+    if not isinstance(records, list):
+        raise ValueError("历史 PR 查询返回无效文件")
+    return [pr for pr in records if isinstance(pr, dict) and pr.get("state") == "MERGED" and pr.get("mergedAt")
+            and isinstance(pr.get("number"), int)
+            and isinstance(pr.get("headRefName"), str)
+            and isinstance(pr.get("baseRefName"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", pr.get("headRefOid") or "")
+            and (pr.get("url") or "").casefold() == f"https://github.com/{slug}/pull/{pr['number']}".casefold()]
+
+
+def historical_target_branches(repo, state):
+    base = state.get("base") or ""
+    explicit = next((base[len(prefix):] for prefix in ("refs/remotes/origin/", "origin/")
+                     if base.startswith(prefix)), "")
+    if explicit:
+        candidates = {explicit}
+    else:
+        default = git(repo, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", missing_ok=True)
+        candidates = {"dev", "main", "master"}
+        if default.startswith("origin/"):
+            candidates.add(default[len("origin/"):])
+    targets = set()
+    for target in candidates:
+        try:
+            ref = f"refs/remotes/origin/{target}"
+            if git(repo, "merge-base", state["base_commit"], ref, missing_ok=True) == state["base_commit"]:
+                targets.add(target)
+        except ValueError:
+            continue
+    return targets
+
+
+def historical_merged_pr(repo, head, branch, cache, targets):
+    if not targets:
+        return None
+    if repo not in cache:
+        try:
+            slug = github_repo_slug(repo)
+            cache[repo] = (slug, query_merged_prs(slug))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            cache[repo] = error
+    value = cache[repo]
+    if isinstance(value, Exception):
+        raise ValueError(str(value))
+    slug, prs = value
+    prs = [pr for pr in prs if pr["baseRefName"] in targets]
+    exact = next((pr for pr in prs if pr["headRefOid"] == head), None)
+    if exact:
+        return exact
+    candidates = [pr for pr in prs if pr["headRefName"] == branch]
+    if not candidates and branch:
+        candidates = [pr for pr in query_merged_prs(slug, branch)
+                      if pr["headRefName"] == branch and pr["baseRefName"] in targets]
+    for pr in candidates:
+        try:
+            if git(repo, "merge-base", head, pr["headRefOid"], missing_ok=True) == head:
+                return pr
+        except ValueError:
+            continue
+    return None
+
+
+def idle_implementation_proof(state, cache):
+    repo, worktree = Path(state["repo"]), Path(state["worktree"])
+    check_worktree(repo, worktree)
+    if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True) != state.get("branch"):
+        raise ValueError("原工作区分支已变更")
+    if git(worktree, "status", "--porcelain=v1", "--untracked-files=normal"):
+        raise ValueError("存在未提交修改或未跟踪文件")
+    head = git(worktree, "rev-parse", "HEAD")
+    if head == state.get("base_commit"):
+        return True, None
+    return False, historical_merged_pr(str(repo), head, state["branch"], cache,
+                                       historical_target_branches(repo, state))
+
+
 def maintenance(args):
     from collections import Counter
     from controller_notifications import expire_messages
@@ -1356,13 +1445,17 @@ def maintenance(args):
         if args.scheduled:
             if not config["automatic"]:
                 return {"disabled": True}
-            if marker.is_file() and time.time() - marker.stat().st_mtime < 86400:
+            if marker.is_file() and time.time() - marker.stat().st_mtime < storage.maintenance_interval(ROOT):
                 return {"scheduled_recently": True}
             write_state(marker, {"started_at": timestamp()})
-        report = {"apply": args.apply, "policy": config, "archive_candidates": [], "archived": [],
+        low_disk = storage.low_disk(ROOT)
+        snapshot_hours = min(config["snapshot_hours"], config["low_disk_snapshot_hours"]) if low_disk else config["snapshot_hours"]
+        report = {"apply": args.apply, "policy": config, "low_disk": low_disk, "effective_snapshot_hours": snapshot_hours, "archive_candidates": [], "archived": [],
+                  "historical_merge_candidates": [], "unchanged_base_candidates": [],
                   "newly_closed": [], "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
         reasons = Counter()
         records = storage_records()
+        merged_cache = {}
         groups = {}
         for job, state in records:
             groups.setdefault(task_group(state), []).append(job)
@@ -1401,8 +1494,10 @@ def maintenance(args):
                     if state["status"] != "done" or not state.get("session_id"):
                         reasons["工作区任务未完成或缺少续接会话"] += 1
                         continue
+                    historical_pr = None
+                    unchanged_base = False
                     if state["read_only"]:
-                        if idle < config["snapshot_hours"]:
+                        if idle < snapshot_hours:
                             reasons["只读快照仍在保留期"] += 1
                             continue
                     else:
@@ -1425,19 +1520,40 @@ def maintenance(args):
                                 if args.apply:
                                     state["delivery_closed"] = closed
                                     write_state(job / "state.json", state)
-                        if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
-                            reasons["实施任务尚未登记已合并和验收闭环或仍在保留期"] += 1
-                            continue
+                        if closed:
+                            if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
+                                reasons["已交付工作区仍在保留期"] += 1
+                                continue
+                        else:
+                            if idle < config["closed_hours"]:
+                                reasons["实施工作区仍在保留期"] += 1
+                                continue
+                            try:
+                                unchanged_base, historical_pr = idle_implementation_proof(state, merged_cache)
+                            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                                reasons[str(error).split("：", 1)[0]] += 1
+                                continue
+                            if historical_pr and storage.age_hours(historical_pr["mergedAt"]) < config["closed_hours"]:
+                                reasons["已合并工作区仍在保留期"] += 1
+                                continue
+                            if not unchanged_base and not historical_pr:
+                                reasons["无已合并 PR 或原始基线证明"] += 1
+                                continue
                         restored = (state.get("worktree_archive") or {}).get("restored_at")
                         if restored and storage.age_hours(restored) < config["closed_hours"]:
                             reasons["刚恢复的实施工作区仍在保留期"] += 1
                             continue
                     try:
-                        details = storage.archive_details(ROOT, state, git, check_worktree)
+                        details = storage.archive_details(ROOT, state, git, check_worktree,
+                                                          merged_pr=historical_pr, unchanged_base=unchanged_base)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
                         reasons[str(error).split("：", 1)[0]] += 1
                         continue
                     report["archive_candidates"].append(state["id"])
+                    if historical_pr:
+                        report["historical_merge_candidates"].append(state["id"])
+                    if unchanged_base:
+                        report["unchanged_base_candidates"].append(state["id"])
                     if args.apply:
                         storage.archive_worktree(job, state, details, git, write_state)
                         report["archived"].append(state["id"])
