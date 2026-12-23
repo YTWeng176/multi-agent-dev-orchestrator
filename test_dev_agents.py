@@ -1096,8 +1096,8 @@ class DevAgentsTest(unittest.TestCase):
             self.assertEqual(select([invalid])[-1], "--resume")
         self.assertEqual(select([row, dict(row, sessionId=other)]), ["attach", sid])
         register(other)
-        self.assertEqual(select([row, dict(row, sessionId=other)], "2\\n"), ["attach", other])
-        self.assertEqual(select([row, dict(row, sessionId=other)], "\\n")[-1], "--resume")
+        self.assertEqual(select([row, dict(row, sessionId=other)], "2\n"), ["attach", other])
+        self.assertEqual(select([row, dict(row, sessionId=other)], "\n")[-1], "--resume")
         self.assertNotEqual(self.invoke("claude", "--reconnect", "--bg").returncode, 0)
 
     def test_claude_controller_hook_malformed_input_blocks(self):
