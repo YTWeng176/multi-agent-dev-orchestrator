@@ -758,6 +758,30 @@ class DevAgentsTest(unittest.TestCase):
         self.assertIn("已有 CI 证据", self.cli("result", second["id"]))
         self.assertEqual(len(json.loads(self.cli("list"))), 2)
 
+    def test_pending_owner_resume_recovers_related_implementation_branch(self):
+        plan = self.prepare("READY\n首轮任务书")
+        first = json.loads(self.cli("implement", plan["id"], "--wait"))
+        branch = first["branch"] + "-shortfall"
+        subprocess.run([GIT, "-C", first["worktree"], "switch", "-c", branch],
+                       check=True, capture_output=True)
+        self.cli("defer", plan["id"], "--text", "补充要求：只保留原候选")
+        blocked = self.invoke("implement", plan["id"], "--continue-delivery", "--adopt-branch", branch)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("--pending", blocked.stderr)
+        revised = json.loads(self.cli("resume", plan["id"], "--pending", "--wait"))
+        for key in ("id", "session_id", "worktree"):
+            self.assertEqual(revised[key], plan[key])
+        self.assertEqual(revised["implementation_worktree"], first["worktree"])
+        self.assertEqual(json.loads(self.cli("pending", plan["id"])), [])
+        self.assertEqual(json.loads(self.cli("status", first["id"]))["branch"], first["branch"])
+        second = json.loads(self.cli("implement", plan["id"], "--wait"))
+        for key in ("id", "session_id", "worktree"):
+            self.assertEqual(second[key], first[key])
+        self.assertEqual(second["branch"], branch)
+        self.assertEqual(second["prepared_round"], revised["round"])
+        self.assertEqual(second["round"], first["round"] + 1)
+        self.assertEqual(len(json.loads(self.cli("list"))), 2)
+
     def test_end_to_end_rules_reach_requirement_owner_and_codex(self):
         plan = self.prepare("READY\n按真实入口跑主链路")
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))

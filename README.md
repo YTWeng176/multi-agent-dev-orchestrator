@@ -56,7 +56,7 @@ python3 install.py
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
 | `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给实施 Agent（默认 Codex）。使用 `--backend claude` 或 `--backend agy` 选择执行者；续接默认使用原执行者、会话和 worktree。显式更换执行者仍保留原任务工作区与各执行者会话。 |
-| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原实施会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；已核实原 worktree 的个人任务分支变化时，可用 `--adopt-branch <分支>` 登记。 |
+| `dev-agents implement <需求ID> --continue-delivery --wait` | 在原实施会话补齐尚未完成的提交、推送、PR、CI 和独立评审。可用 `--delivery-note` 交接补充证据；同一任务命名空间内且沿用原基线的分支变化可自动登记；其他个人任务分支在核实后可用 `--adopt-branch <分支>` 登记。存在待补充时先续接原需求，负责人可以只读核对任何同任务 worktree 的实际分支。 |
 | `dev-agents list --query <关键词>` | 在历史任务、任务书和结果中找到原负责人。 |
 | `dev-agents status <ID>` / `dev-agents result <ID>` / `dev-agents log <ID>` | 查询进度、结果、诊断日志。 |
 | `dev-agents wait <ID>` / `dev-agents cancel <ID>` | 重新跟踪或取消执行。 |
