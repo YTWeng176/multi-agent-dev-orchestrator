@@ -1300,6 +1300,56 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(explicit.returncode, 1)
         self.assertEqual(json.loads(explicit.stdout)["failure_kind"], "quota")
 
+    def test_resume_auto_routes_review_or_pending_only(self):
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        cmd = ("resume", plan["id"], "--wait")
+        self.assertNotEqual(self.invoke(*cmd).returncode, 0)
+        self.fake_plan_reviewer("AGREE\n原始依据")
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+        result = json.loads(self.cli(*cmd))
+        self.assertEqual(result["consultation_id"], review["id"])
+        self.assertEqual(result["handoff_status"], "READY")
+        self.assertEqual(result["session_id"], plan["session_id"])
+        self.assertIn("原始依据", (pathlib.Path(plan["run_dir"]) / "round-2/task.md").read_text())
+        self.assertNotEqual(self.invoke(*cmd).returncode, 0)
+        self.assertEqual(json.loads(self.cli("status", plan["id"]))["round"], 2)
+
+    def test_resume_mixed_flags_and_text_relay_keep_budget(self):
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n实际阻断")
+        for count in (1, 2):
+            review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+            flags = ["--consultation", review["id"]] if count == 1 else []
+            result = self.resume(plan["id"], "补充要求：转述评议", "--review-required", *flags, "--wait")
+            self.assertEqual(result["consultation_id"], review["id"])
+            self.assertEqual(result["review_count"], count)
+        self.assertEqual(result["handoff_status"], "NEEDS_INPUT")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+
+    def test_explicit_agree_binds_current_round_despite_repeated_flag(self):
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        self.fake_plan_reviewer("AGREE\n核实完毕")
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+        args = ("resume", plan["id"], "--review-required", "--consultation", review["id"],
+                "--wait", "--text", "补充要求：核对原意见")
+        result = json.loads(self.cli(*args))
+        self.assertEqual((result["review_count"], result["handoff_status"]), (1, "READY"))
+        self.assertNotEqual(self.invoke(*args).returncode, 0)
+
+    def test_new_input_cannot_inherit_unconsumed_approval(self):
+        self.fake_plan_reviewer("AGREE\n仅限旧稿")
+        for queued in (True, False):
+            plan = self.prepare("NEEDS_REVIEW\n方案")
+            self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait")
+            options = ["--text", "补充要求：更改接口"]
+            if queued:
+                self.cli("defer", plan["id"], *options)
+                options = []
+            result = json.loads(self.cli("resume", plan["id"], "--wait", *options))
+            self.assertEqual(result["handoff_status"], "NEEDS_REVIEW")
+            self.assertIsNone(result.get("consultation_id"))
+            self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+
     def test_review_reuse_scope_reset_and_reconnect(self):
         plan = self.prepare("NEEDS_REVIEW\n候选方案")
         self.fake_plan_reviewer("AGREE\n已核对兼容性")

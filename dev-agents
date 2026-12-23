@@ -199,8 +199,10 @@ def resume_with_pending(args):
         if args.pending and not notes:
             raise ValueError("没有待续接的补充")
         text = "\n\n".join(note["text"] for note in notes)
-        if not args.pending:
+        if args.text is not None or args.file is not None:
             text = "\n\n".join(filter(None, (text, input_text(args))))
+        if not text and (args.attachment or args.intent or args.restore_owner):
+            raise ValueError("附件、授权变更或切回负责人时请说明本次补充")
         state = resume_job(job, text, args.timeout, intent=args.intent,
                            consultation=args.consultation, review_required=args.review_required,
                            pending_count=len(notes), restore_owner=args.restore_owner,
@@ -391,6 +393,26 @@ def start(args):
     return enqueue(state, text, args.attachment)
 
 
+def current_review(plan):
+    """在原需求 pending_lock 内复用本轮意见；历史重复记录不猜测选取。"""
+    matches = []
+    for directory, candidate in storage_records():
+        if (candidate.get("review_of"), candidate.get("review_round")) != (plan["id"], plan["round"]):
+            continue
+        current = status(directory)
+        if current["status"] == "done":
+            try:
+                review_feedback(plan, current["id"])
+            except (ValueError, OSError):
+                continue
+        elif current["status"] not in ACTIVE:
+            continue
+        matches.append(current)
+    if len(matches) > 1:
+        raise ValueError("本轮存在多份评议，请核对后用 --consultation 明确指定：" + "、".join(m["id"] for m in matches))
+    return matches[0] if matches else None
+
+
 def review_plan(args):
     plan_job = job_directory(args.id)
     with pending_lock(plan_job):
@@ -400,18 +422,9 @@ def review_plan(args):
                 raise ValueError("原需求有新补充，请先更新草案")
             if plan.get("review_count", 0) >= 2:
                 raise ValueError("已评议两轮，请先解决具体阻断，再按修订方案发起新讨论")
-            # 同一草案只接回一份有效意见，包括控制台重连和并发重试。
-            for directory, candidate in storage_records():
-                if (candidate.get("review_of"), candidate.get("review_round")) == (plan["id"], plan["round"]):
-                    current = status(directory)
-                    if current["status"] in ACTIVE:
-                        return current
-                    if current["status"] == "done":
-                        try:
-                            review_feedback(plan, current["id"])
-                        except (ValueError, OSError):
-                            continue
-                        return current
+            existing = current_review(plan)
+            if existing:
+                return existing
         return enqueue_review(args, plan_job, plan)
 
 
@@ -567,12 +580,30 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
         if (intent or consultation or review_required) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
-        if review_required and consultation:
-            raise ValueError("新方案请先更新草案，不能同时接回旧意见")
+        awaiting = (state.get("purpose") == "requirement" and state["status"] == "done"
+                    and state.get("handoff_status") == "NEEDS_REVIEW")
         verdict = None
+        explicit = bool(consultation)
+        if awaiting and not explicit and not pending_count:
+            candidate = current_review(state)
+            if candidate and candidate["status"] == "done":
+                consultation = candidate["id"]
+            elif candidate and not text:
+                raise ValueError(f"评议尚在运行，请先 wait {candidate['id']}，再 resume {state['id']} --wait")
         if consultation:
             verdict, feedback = review_feedback(state, consultation)
-            text += f"\n\n## 本轮已核对的独立意见\n\n{feedback}"
+            if not awaiting:
+                raise ValueError("当前需求未等待评议，不能接回旧意见")
+            # 文本可能是新的需求，不能自动把原稿的同意移给新输入。
+            if verdict == "AGREE" and (attachments or (text and not explicit)):
+                consultation = verdict = None
+                review_required = True
+            else:
+                review_required = False
+                text = text or "逐项核对独立意见与补充要求，在原授权范围内收敛。实质变化须重新评议。"
+                text += f"\n\n## 本轮已核对的独立意见\n\n{feedback}"
+        if not text:
+            raise ValueError("没有可接回的本轮评议或待处理补充，请核对状态或提供 --text")
         session_id = state.get("session_id")
         if restore_owner:
             original = state.get("quota_fallback", {})
@@ -657,7 +688,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             state["review_required"] = (
                 review_required or bool(state.get("review_required")) or previous_handoff == "NEEDS_REVIEW" or bool(consultation)
             )
-            if review_required or (previous_handoff != "NEEDS_REVIEW" and state.get("review_verdict") == "AGREE" and not consultation):
+            # 等待评议时，改用文本转述或重复传入 --review-required 都不重置预算。
+            if not awaiting and (review_required or (state.get("review_verdict") == "AGREE" and not consultation)):
                 state["review_count"] = 0
             if consultation:
                 state["review_count"] = state.get("review_count", 0) + 1
@@ -1404,7 +1436,7 @@ def positive_integer(value):
 def add_task_input(parser, *, pending=False):
     parser.allow_abbrev = False
     parser.add_argument("--attachment", action="append", default=[], metavar="PATH", help="交接本机用户图片（可重复）")
-    group = parser.add_mutually_exclusive_group(required=True)
+    group = parser.add_mutually_exclusive_group(required=not pending)
     group.add_argument("-f", "--file", help="Markdown 任务书")
     group.add_argument("--text", help="直接传入用户原话或交接材料")
     if pending:
@@ -1773,14 +1805,14 @@ def main():
     dispatch.add_argument("--adopt-branch", help="登记原实施工作区当前的个人任务分支")
     dispatch.add_argument("--timeout", type=positive_integer, help="覆盖实施超时秒数")
     dispatch.add_argument("--wait", action="store_true", help="提交后等待本轮结果")
-    follow_up = sub.add_parser("resume", help="在原实施或需求负责人会话继续任务")
+    follow_up = sub.add_parser("resume", help="自动接回待处理补充或本轮评议；提供文本时续接原会话")
     follow_up.add_argument("id")
     add_task_input(follow_up, pending=True)
     follow_up.add_argument("--timeout", type=positive_integer, help="覆盖原任务超时秒数")
     follow_up.add_argument("--intent", choices=("analysis", "implementation"), help="设置需求续接轮次的授权")
     follow_up.add_argument("--restore-owner", action="store_true", help="额度恢复后接回原负责人会话")
     follow_up.add_argument("--consultation", help="接回当前方案轮次的独立意见任务 ID")
-    follow_up.add_argument("--review-required", action="store_true", help="本次续接须取得独立第二意见")
+    follow_up.add_argument("--review-required", action="store_true", help="实质变更需新评议；显式接回本轮意见时无需重复指定")
     follow_up.add_argument("--wait", action="store_true", help="提交后等待本轮结果")
     deferred = sub.add_parser("defer", help="为正在执行的原需求登记后续补充")
     deferred.add_argument("id")

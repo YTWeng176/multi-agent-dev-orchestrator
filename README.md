@@ -53,7 +53,8 @@ python3 install.py
 | --- | --- |
 | `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立需求负责人承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
 | `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy → Claude，Claude → agy）；可指定 `--reviewer codex`。 |
-| `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。方案评议回执可使用 `--consultation <评议任务ID>`。 |
+| `dev-agents resume <原需求ID> --wait` | 优先续接排队补充，否则接回当前草案唯一有效评议。多份意见用 `--consultation <评议ID>` 指定；显式接回时重复标记不重置计数。 |
+| `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。实质变化加 `--review-required`，不要附上旧评议。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
 | `dev-agents pending <ID>` / `dev-agents resume <ID> --pending --wait` | 查看并续接已登记补充。 |
 | `dev-agents implement <需求ID> --wait` | 将通过方案流程的任务书交给实施 Agent（默认 Codex）。使用 `--backend claude` 或 `--backend agy` 选择执行者；续接默认使用原执行者、会话和 worktree。显式更换执行者仍保留原任务工作区与各执行者会话。 |
