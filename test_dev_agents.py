@@ -1049,6 +1049,57 @@ class DevAgentsTest(unittest.TestCase):
         self.assertTrue(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].endswith(" || exit 2"))
         self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
 
+    def test_controller_resume_and_background_keep_user_settings_and_hooks(self):
+        self.fake("claude", """
+            import sys,json
+            print(json.dumps(sys.argv[1:]))
+        """)
+        session = "12345678-1234-4234-9234-123456789abc"
+        for opts in ([], ["--resume"], ["--resume", session], ["--bg"], ["--resume", session, "--bg"]):
+            args = json.loads(self.cli("claude", *opts))
+            self.assertEqual(args[args.index("--setting-sources")+1], "user")
+            self.assertEqual(args[args.index("--permission-mode")+1], "bypassPermissions")
+            settings = json.loads(args[args.index("--settings")+1])
+            self.assertNotIn("skipDangerousModePermissionPrompt", settings)
+            self.assertTrue(settings["hooks"]["PreToolUse"])
+            self.assertTrue(settings["hooks"]["PermissionRequest"])
+            if opts:
+                self.assertEqual(args[-len(opts):], opts)
+        self.assertNotEqual(self.invoke("claude", "--resume", "--bg").returncode, 0)
+        self.assertNotEqual(self.invoke("claude", "--resume", "bad").returncode, 0)
+
+    def test_controller_reconnect_matches_only_registered_live_workspace(self):
+        sid = "abcde123-1234-4234-9234-123456789abc"
+        other = "abcde123-1234-4234-9234-123456789def"
+        def register(value):
+            subprocess.run([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
+                           input=json.dumps({"hook_event_name": "SessionStart", "session_id":value}),
+                           text=True, capture_output=True, env=self.env, check=True)
+        def select(rows, choice=""):
+            self.env["ROWS"] = json.dumps(rows)
+            result = subprocess.run([sys.executable, str(SCRIPT), "claude", "--reconnect"],
+                                    input=choice, text=True, capture_output=True, env=self.env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout.split("ARGS:")[-1])
+        self.fake("claude", """
+            import sys, os, json
+            if sys.argv[1] == "agents":
+                assert sys.argv[2:] == ["--json", "--all"]
+                print(os.environ["ROWS"])
+            else:
+                print("ARGS:" + json.dumps(sys.argv[1:]))
+        """)
+        row = dict(kind="background", cwd=str(self.workspace), state="blocked", pid=123, sessionId=sid)
+        register(sid)
+        for invalid in (dict(row, cwd=str(self.repo)), dict(row, state="failed"),
+                        dict(row, pid=None), dict(row, kind="interactive"), dict(row, sessionId=other)):
+            self.assertEqual(select([invalid])[-1], "--resume")
+        self.assertEqual(select([row, dict(row, sessionId=other)]), ["attach", sid])
+        register(other)
+        self.assertEqual(select([row, dict(row, sessionId=other)], "2\\n"), ["attach", other])
+        self.assertEqual(select([row, dict(row, sessionId=other)], "\\n")[-1], "--resume")
+        self.assertNotEqual(self.invoke("claude", "--reconnect", "--bg").returncode, 0)
+
     def test_claude_controller_hook_malformed_input_blocks(self):
         hook = SCRIPT.with_name("claude_controller_hook.py")
         result = subprocess.run([sys.executable, str(hook)], input="not-json",

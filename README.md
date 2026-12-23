@@ -39,6 +39,10 @@ python3 install.py
 
 安装器将命令链接到当前检出目录，在 `~/Dev-Hub` 初始化项目索引和工作台 Hook，并保留已有的项目索引和其他 Hook。更新代码时，在仓库执行 `git pull` 和 `python3 install.py` 刷新 Hook 后，重新打开总管。已有命令符号链接需要切换时执行 `python3 install.py --replace`。
 
+Claude 总管可用 `dev-agents claude --resume` 前台选择会话，或追加完整会话 UUID 精确恢复。用 `dev-agents claude --bg` 启动原生后台，已有后台会话用 `claude attach <ID>` 接入。总管读取 Claude 用户设置（包含用户 Hook 和插件），排除项目及本地设置。首次使用后台 bypassPermissions 前需本人在前台确认声明。变更启动选项后需要重新打开总管。
+
+macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-resume.command) 即可接回总管，也可以把文件复制到桌面。对应命令为 `dev-agents claude --reconnect`。启动 Hook 在状态目录的 `claude-controllers/` 下以会话 UUID 登记空文件。只自动接回当前工作台已登记的后台总管，多条时选择序号，无匹配或列表不可用时打开历史选择。旧版未登记的活动会话用 `claude attach <ID>`。用新启动参数恢复已有后台记录时 Claude 可能生成会话副本，以实际返回的 ID 为准。
+
 运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求默认由独立 Claude Sonnet High 负责；日志告警、实时数据库、服务、GitHub PR 或 Git 历史等需命令取证的只读新需求优先交给独立 agy。复杂方案由另一模型交叉评议；已有或用户指定的 Claude 需求负责人可由独立 agy 补证并在原 Claude 会话收敛。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
