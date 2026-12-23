@@ -763,7 +763,7 @@ def agy_command(state, resume_session=None):
 
 def claude_owner_command(state, resume_session=None):
     worktree = Path(state["worktree"])
-    argv = [binary("claude"), "-p", "--output-format", "json",
+    argv = [binary("claude"), "-p", "--output-format", "stream-json", "--verbose",
             "--model", CLAUDE_ANALYSIS_MODEL, "--effort", "high", "--permission-mode", "bypassPermissions",
             "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--setting-sources", "",
             "--settings", '{"disableAllHooks":true}']
@@ -1154,7 +1154,8 @@ def collect_result(job, state, outcome):
             try:
                 response = claude_response(job)
                 if response.get("is_error") and re.search(r"usage limit|hit your limit|quota exceeded|rate_limit_error", str(response.get("result")), re.I):
-                    outcome.update(failure_kind="quota", error="Claude 额度耗尽，保留原会话")
+                    outcome.update(failure_kind="quota", error="Claude 额度耗尽，保留原会话",
+                                   tool_started=claude_tool_activity(job)[0])
                     if response.get("session_id"):
                         outcome["session_id"] = response["session_id"]
             except (ValueError, OSError):

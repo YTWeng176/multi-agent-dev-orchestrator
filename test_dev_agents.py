@@ -1268,6 +1268,23 @@ class DevAgentsTest(unittest.TestCase):
         self.assertIn(plan["id"], messages[0]["body"])
         self.assertIn("第 2 轮", messages[0]["body"])
 
+    def test_claude_owner_quota_after_read_keeps_session(self):
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
+        self.fake("claude", """
+            import json, sys
+            assert sys.argv[sys.argv.index("--output-format")+1] == "stream-json"
+            assert "--verbose" in sys.argv
+            print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}))
+            print(json.dumps({"type":"result","result":"You've hit your limit","is_error":True,"session_id":"owner"}))
+            sys.exit(1)
+        """)
+        run = self.invoke("prepare", "额度", "--text", "核对接口", "--wait")
+        self.assertEqual(run.returncode, 1)
+        state = json.loads(run.stdout)
+        self.assertEqual((state["backend"], state["session_id"], state["failure_kind"]), ("claude", "owner", "quota"))
+        self.assertTrue(state["tool_started"])
+        self.assertNotIn("quota_fallback", state)
+
     def test_claude_quota_falls_back_without_reusing_foreign_session(self):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
         self.fake("claude", """
