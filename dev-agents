@@ -97,7 +97,10 @@ def show(data):
 
 
 def read_state(job):
-    return json.loads((job / "state.json").read_text(encoding="utf-8"))
+    state = json.loads((job / "state.json").read_text(encoding="utf-8"))
+    if state.get("handoff_status") == "INVALID" and state["status"] == "done":
+        state.update(status="failed", failure_kind="invalid_handoff", error="历史回执格式无效，请续接原负责人")
+    return state
 
 
 def write_state(path, state):
@@ -200,9 +203,8 @@ def resume_with_pending(args):
             text = "\n\n".join(filter(None, (text, input_text(args))))
         state = resume_job(job, text, args.timeout, intent=args.intent,
                            consultation=args.consultation, review_required=args.review_required,
+                           pending_count=len(notes), restore_owner=args.restore_owner,
                            attachments=[path for note in notes for path in note.get("attachments", [])] + args.attachment)
-        if notes:
-            write_state(job / "pending.json", [])
         return state
 
 
@@ -212,6 +214,14 @@ def round_directory(job, state):
 
 
 def wait_for_round(job, initial):
+    with (round_directory(job, initial) / "watch.lock").open("a") as watch:
+        fcntl.flock(watch, fcntl.LOCK_SH)
+        result = watch_round(job, initial)
+        (round_directory(job, initial) / "watched").touch()
+        return result
+
+
+def watch_round(job, initial):
     number = initial.get("round", 1)
     print(f"正在跟踪 {initial['name']}（任务 {initial['id']}，第 {number} 轮）", file=sys.stderr, flush=True)
     # 新一轮启动前会归档上一轮，避免较早的跟踪命令读到较新的结果。
@@ -223,7 +233,7 @@ def wait_for_round(job, initial):
         if state["status"] not in ACTIVE:
             state["pending"] = len(pending_notes(job))
             show(state)
-            return 0 if state["status"] == "done" else 1
+            return 0 if state["status"] == "done" and state.get("handoff_status") != "INVALID" else 1
         time.sleep(0.5)
 
 
@@ -363,7 +373,7 @@ def start(args):
             state.update(branch=f"{BRANCH_PREFIX}agent-{job_id}", read_only=args.read_only)
         else:
             controller_backend = os.getenv("DEV_AGENTS_CONTROLLER_BACKEND")
-            state.update(purpose="requirement", read_only=True, analysis_only=args.analysis_only,
+            state.update(purpose="requirement", read_only=True, analysis_only=args.analysis_only, owner_pinned=bool(args.owner),
                          review_required=args.review_required,
                          controller_backend=controller_backend if controller_backend in {"agy", "claude"} else backend)
             if backend == "claude":
@@ -383,11 +393,31 @@ def start(args):
 
 def review_plan(args):
     plan_job = job_directory(args.id)
-    plan = status(plan_job)
+    with pending_lock(plan_job):
+        plan = status(plan_job)
+        if plan.get("handoff_status") == "NEEDS_REVIEW" and plan["status"] == "done":
+            if pending_notes(plan_job):
+                raise ValueError("原需求有新补充，请先更新草案")
+            if plan.get("review_count", 0) >= 2:
+                raise ValueError("已评议两轮，请先解决具体阻断，再按修订方案发起新讨论")
+            # 同一草案只接回一份有效意见，包括控制台重连和并发重试。
+            for directory, candidate in storage_records():
+                if (candidate.get("review_of"), candidate.get("review_round")) == (plan["id"], plan["round"]):
+                    current = status(directory)
+                    if current["status"] in ACTIVE:
+                        return current
+                    if current["status"] == "done":
+                        try:
+                            review_feedback(plan, current["id"])
+                        except (ValueError, OSError):
+                            continue
+                        return current
+        return enqueue_review(args, plan_job, plan)
+
+
+def enqueue_review(args, plan_job, plan):
     if plan.get("purpose") != "requirement" or plan["status"] != "done" or plan.get("handoff_status") != "NEEDS_REVIEW":
         raise ValueError("需要已完成且等待交叉讨论的需求轮次")
-    if pending_notes(plan_job):
-        raise ValueError("原需求有新补充，请先更新草案")
     text = input_text(args)
     reviewer = args.reviewer or ("agy" if plan["backend"] == "claude" else "claude")
     state = new_job(reviewer, f"{plan['name']} · 方案交叉讨论", args.timeout)
@@ -464,6 +494,8 @@ def implement(args):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
             raise ValueError(f"原需求有待处理补充，请先执行 resume {args.id} --pending --wait 续接负责人")
+        if plan.get("handoff_status") == "NEEDS_INPUT":
+            raise ValueError("NEEDS_INPUT：尚有待解决的具体阻断，请查看原负责人回执")
         if plan.get("review_required") and plan.get("review_verdict") != "AGREE":
             raise ValueError("方案尚未完成交叉讨论，当前需要 NEEDS_REVIEW")
         owner_session = plan.get("session_id")
@@ -522,7 +554,7 @@ def implement(args):
 
 def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_session=None,
                consultation=None, review_required=False, adopt_branch=None, attachments=(), implementation_backend=None,
-               controller_backend=None):
+               controller_backend=None, pending_count=0, restore_owner=False):
     with (job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -535,13 +567,24 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
         if (intent or consultation or review_required) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
+        if review_required and consultation:
+            raise ValueError("新方案请先更新草案，不能同时接回旧意见")
         verdict = None
         if consultation:
             verdict, feedback = review_feedback(state, consultation)
             text += f"\n\n## 本轮已核对的独立意见\n\n{feedback}"
         session_id = state.get("session_id")
+        if restore_owner:
+            original = state.get("quota_fallback", {})
+            if state.get("purpose") != "requirement" or not original.get("session_id"):
+                raise ValueError("没有可恢复的原负责人会话")
+            binary(original["backend"])
+            text += "\n\n以下为接手期间的历史材料，本轮输入优先：\n" + transfer_context(job, job / f"round-{state['round'] + 1}")
+            current = Path(state["result"])
+            if state["status"] == "done" and current.is_file():
+                text += "\n" + task_text(current)
         switching = implementation_backend and implementation_backend != state["backend"]
-        if not switching and (not isinstance(session_id, str) or not session_id.strip()):
+        if not switching and not restore_owner and (not isinstance(session_id, str) or not session_id.strip()):
             raise ValueError("原任务没有可续接的会话 ID，请先查看原任务日志")
         if adopt_branch and (state["read_only"] or not state.get("worktree")):
             raise ValueError("仅可登记原实施工作区当前分支")
@@ -572,6 +615,9 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             update(job, state, status="interrupted", error="后台进程已退出，可检查已有日志与工作区")
         images = store_images(job / "attachments", attachments)
         write_state(round_directory(job, state) / "outcome.json", state)
+        if restore_owner:
+            state.update(state.pop("quota_fallback"))
+            state["owner_pinned"] = True
         if images:
             state["attachments"] = list(dict.fromkeys(state.get("attachments", []) + images))
         if switching:
@@ -599,6 +645,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         state.pop("recovery", None)
         state.pop("delivery_closed", None)
         state.pop("delivery_verified", None)
+        state["pending_count"] = pending_count
         previous_handoff = state.pop("handoff_status", None)
         state.update(round=number, result=str(folder / "result.md"), log=str(folder / "events.log"))
         if adopt_branch:
@@ -610,7 +657,13 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             state["review_required"] = (
                 review_required or bool(state.get("review_required")) or previous_handoff == "NEEDS_REVIEW" or bool(consultation)
             )
-            state.update(review_verdict=verdict, consultation_id=consultation)
+            if review_required or (previous_handoff != "NEEDS_REVIEW" and state.get("review_verdict") == "AGREE" and not consultation):
+                state["review_count"] = 0
+            if consultation:
+                state["review_count"] = state.get("review_count", 0) + 1
+                state.update(review_verdict=verdict, consultation_id=consultation)
+            elif review_required:
+                state.update(review_verdict=None, consultation_id=None)
         if intent:
             state["analysis_only"] = intent == "analysis"
         if prepared_round is not None:
@@ -694,7 +747,7 @@ def agy_command(state, resume_session=None):
     argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan" if state["read_only"] else "accept-edits",
             "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
     worktree = state.get("worktree")
-    if resume_session or state["round"] > 1:
+    if resume_session or state["round"] > 1 or state.get("quota_fallback"):
         if worktree:
             check_resume_worktree(state)
         if resume_session or state.get("session_id"):
@@ -714,9 +767,10 @@ def claude_owner_command(state, resume_session=None):
             "--model", CLAUDE_ANALYSIS_MODEL, "--effort", "high", "--permission-mode", "bypassPermissions",
             "--tools", "Read,Glob,Grep", "--strict-mcp-config", "--setting-sources", "",
             "--settings", '{"disableAllHooks":true}']
-    if resume_session or state.get("round", 1) > 1:
+    if resume_session or state.get("round", 1) > 1 or state.get("quota_fallback"):
         check_resume_worktree(state)
-        argv += ["--resume", resume_session or state["session_id"]]
+        if resume_session or state.get("session_id"):
+            argv += ["--resume", resume_session or state["session_id"]]
     else:
         create_worktree(state)
     if state.get("implementation_worktree"):
@@ -858,7 +912,9 @@ def finish_agy(folder, result, details):
         details["session_id"] = result["conversation_id"]
     answer = result.get("response")
     if result.get("status") != "SUCCESS" or not isinstance(answer, str) or not answer.strip():
-        error = result.get("error") or result.get("status") or "没有有效回答"
+        if result.get("status") == "SUCCESS":
+            details["failure_kind"] = "invalid_handoff"
+        error = result.get("error") or ("回答为空" if result.get("status") == "SUCCESS" else result.get("status")) or "没有有效回答"
         return {"status": "failed", "error": f"agy 分析失败：{error}", **details}
     (folder / "result.md").write_text(answer, encoding="utf-8")
     return {"status": "done", **details}
@@ -886,6 +942,7 @@ def run_child(job, state, argv, worktree, recovery_note=""):
         prompt = (
             "你是独立方案评议人。根据原需求、事实和负责人草案独立检查方案的必要性、接口边界、"
             "兼容性、风险、替代方案以及端到端验收。只读讨论，指出最重要的分歧和证据。"
+            "只把有证据且影响正确性、安全或验收的缺口作为阻断。仅 PR 拆合、清单补充和措辞不阻断。复议只核实原阻断及新增风险。"
             "若有会影响实施的未决问题，第一行写 CHANGES_REQUIRED；可接受才写 AGREE。"
             "下一行起写依据及需修改的条目，不加代码围栏。\n\n" + prompt
         )
@@ -898,9 +955,12 @@ def run_child(job, state, argv, worktree, recovery_note=""):
     if state.get("purpose") == "requirement":
         intent = "这轮只分析，收敛后用 ANALYSIS 交付。" if state["analysis_only"] else "这轮可准备实施任务书。"
         if state.get("review_verdict") == "AGREE":
-            intent += "已收到当前草案的独立同意。逐项处理意见；仍有分歧或实质修改时再次返回 NEEDS_REVIEW。"
+            intent += "已有独立同意。仅调整 PR 拆合、清单、文字、测试证据时沿用结论。若接口语义、范围、权限、架构、迁移或风险实质变化必须返回 NEEDS_REVIEW。"
         elif state.get("review_required"):
-            intent += "本需求须交叉讨论。给出草案或修订稿并返回 NEEDS_REVIEW，直到独立意见同意。"
+            if state.get("review_count", 0) >= 2:
+                intent += "已评议两轮，停止循环。用 NEEDS_INPUT 列出尚未解决的具体阻断、证据和最小修订建议，禁止直接进入实施。"
+            else:
+                intent += "本需求须交叉讨论。给出草案或修订稿并返回 NEEDS_REVIEW。"
         if state["backend"] == "claude":
             intent += "本轮只可读取固定工作区及明确加入的资料。若需要实时数据库、服务或其他运行证据，列出具体查证问题，由总管安排只读 agy 补证，再续接本需求。"
         implementation = state.get("implementation_worktree")
@@ -1068,6 +1128,10 @@ def collect_result(job, state, outcome):
     elif backend == "claude" and outcome["status"] == "done":
         try:
             response = claude_response(job)
+            if state.get("purpose") == "requirement" and response.get("session_id"):
+                outcome["session_id"] = response["session_id"]
+                if not response.get("is_error") and not str(response.get("result") or "").strip():
+                    outcome["failure_kind"] = "invalid_handoff"
             answer = response["result"]
             if response.get("is_error") or not isinstance(answer, str) or not answer.strip():
                 raise ValueError("Claude 返回错误或空结果")
@@ -1083,6 +1147,18 @@ def collect_result(job, state, outcome):
                 outcome.update(status="failed", failure_kind="claude_tool_text",
                                error="Claude 返回了未执行的工具调用文本，缺少有效回答")
 
+    if state.get("purpose") == "requirement" and outcome["status"] == "failed":
+        if backend == "agy" and re.search(r"Individual quota reached|quota exhausted", outcome.get("error", ""), re.I):
+            outcome["failure_kind"] = "quota"
+        elif backend == "claude":
+            try:
+                response = claude_response(job)
+                if response.get("is_error") and re.search(r"usage limit|hit your limit|quota exceeded|rate_limit_error", str(response.get("result")), re.I):
+                    outcome.update(failure_kind="quota", error="Claude 额度耗尽，保留原会话")
+                    if response.get("session_id"):
+                        outcome["session_id"] = response["session_id"]
+            except (ValueError, OSError):
+                pass
     if outcome["status"] == "done" and state.get("prepared_from") and state["backend"] in {"claude", "agy"}:
         if state["backend"] == "claude":
             started, executed = claude_tool_activity(job)
@@ -1101,6 +1177,22 @@ def collect_result(job, state, outcome):
     result = job / "result.md"
     if outcome["status"] == "done" and (not result.is_file() or not result.read_text(encoding="utf-8").strip()):
         outcome.update(status="failed", error="进程已退出，结果文件为空，请查看日志")
+        if state.get("purpose") == "requirement":
+            outcome["failure_kind"] = "invalid_handoff"
+    if outcome["status"] == "done" and state.get("purpose") == "requirement":
+        decision, _, body = result.read_text(encoding="utf-8").partition("\n")
+        decision = decision.strip()
+        if not outcome.get("session_id") or decision not in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"} or not body.strip():
+            outcome.update(status="failed", failure_kind="invalid_handoff", error="负责人缺少有效状态、正文或会话 ID")
+        else:
+            if decision == "NEEDS_REVIEW" and state.get("review_verdict") == "AGREE":
+                outcome.update(review_verdict=None, consultation_id=None, review_count=0)
+            if decision in {"READY", "ANALYSIS"} and state.get("review_required") and state.get("review_verdict") != "AGREE":
+                decision = "NEEDS_REVIEW"
+            if decision == "NEEDS_REVIEW" and state.get("review_count", 0) >= 2 and state.get("review_verdict") != "AGREE":
+                decision = "NEEDS_INPUT"
+                result.write_text("NEEDS_INPUT\n两轮仍有阻断，请核对独立意见并提交修订方案。\n" + body, encoding="utf-8")
+            outcome.update(handoff_status=decision, review_required=bool(state.get("review_required")) or decision == "NEEDS_REVIEW")
     if outcome["status"] == "done" and state.get("review_of"):
         try:
             verdict, _ = parse_review(result.read_text(encoding="utf-8"))
@@ -1119,6 +1211,24 @@ def archive_attempt(folder, state, outcome, attempt):
             source.rename(target / name)
     write_state(target / "outcome.json", {"backend": state["backend"], **outcome})
     return str(target)
+
+
+def transfer_context(job, folder):
+    # 仅交接原始目标、最近有效回执和中间用户增量，不传命令日志或隐藏推理。
+    rounds = [job] + sorted((d for d in job.glob("round-*") if d.name[6:].isdigit() and int(d.name[6:]) < int(folder.name[6:])),
+                            key=lambda d: int(d.name[6:]))
+    start = 1
+    context = [task_text(job / "task.md")]
+    for i in range(len(rounds) - 1, -1, -1):
+        prior = rounds[i]
+        if (prior / "outcome.json").exists() and (prior / "result.md").exists():
+            previous = json.loads((prior / "outcome.json").read_text())
+            if previous.get("status") == "done" and previous.get("handoff_status") != "INVALID":
+                context.append(task_text(prior / "result.md"))
+                start = i + 1
+                break
+    context.extend(task_text(d / "task.md") for d in rounds[start:] if (d / "task.md").exists())
+    return "\n\n".join(context)
 
 
 def run_with_recovery(job, folder, state):
@@ -1161,7 +1271,24 @@ def run_with_recovery(job, folder, state):
             return outcome
         if outcome["status"] != "failed" or attempt == 3 or (folder / "cancel").exists():
             return outcome
-        if state.get("review_of") and (state["backend"] == "agy" or
+        if (state.get("purpose") == "requirement" and state["read_only"] and outcome.get("failure_kind") == "quota"
+                and not state.get("quota_fallback") and not outcome.get("tool_started") and not state.get("owner_pinned")):
+            previous = state["backend"]
+            backup = "claude" if previous == "agy" else "agy"
+            try:
+                binary(backup)
+                check_resume_worktree(state)
+                history = transfer_context(job, folder) if folder != job else ""
+            except (OSError, ValueError):
+                return outcome
+            path = archive_attempt(folder, state, outcome, attempt)
+            original = session or state.get("session_id")
+            state.pop("session_id", None)
+            expected_session = resume_session = None
+            update(job, state, backend=backup, host="local", quota_fallback={"backend": previous, "session_id": original},
+                   recovery={"attempt": attempt + 1, "reason": outcome["error"], "previous": path})
+            recovery_note = "原负责人额度耗尽，你在同一工作区只读接手。本轮输入优先；历史材料仅供核对，证据不足请明确指出。\n" + history
+        elif state.get("review_of") and (state["backend"] == "agy" or
                                        state["backend"] == "claude" and state.get("host") == "local"):
             reviewer = state["backend"]
             reason = outcome.get("error", "方案评议失败")
@@ -1176,6 +1303,7 @@ def run_with_recovery(job, folder, state):
             update(job, state, recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
             recovery_note = "上一轮返回了未执行的工具调用。请直接根据正文作答；若材料不足，明确说明缺少的信息。"
         elif session and (outcome.get("failure_kind") == "no_tools" or
+                          state.get("purpose") == "requirement" and outcome.get("failure_kind") in {"invalid_handoff", "claude_tool_text"} or
                           state["backend"] == "codex" and outcome.get("failure_kind") == "invalid_review"):
             # 无工具执行或仅只读的格式错误可安全续接原会话，无需重新派任务。
             reason = outcome["error"]
@@ -1184,7 +1312,9 @@ def run_with_recovery(job, folder, state):
             expected_session = session
             update(job, state, session_id=session,
                    recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
-            if outcome["failure_kind"] == "no_tools":
+            if state.get("purpose") == "requirement":
+                recovery_note = "仅修正上一份回执格式，首行只写 READY、ANALYSIS、NEEDS_INPUT 或 NEEDS_REVIEW 之一，换行提供完整正文，不写进度前言，不重复执行操作。"
+            elif outcome["failure_kind"] == "no_tools":
                 recovery_note = "上一轮没有执行任何工具，任务仍待完成。立即从实际工作区和任务状态检查开始，调用工具执行已授权的工作，核实已有结果后继续，完成或明确受阻后再回复。"
             else:
                 recovery_note = "上一轮评议缺少有效状态或依据。请按规定首行输出 AGREE 或 CHANGES_REQUIRED，后续写出实际核对的证据。"
@@ -1202,21 +1332,23 @@ def worker(job, lease_fd):
                 return
             update(job, state, status="preparing")
             outcome = run_with_recovery(job, folder, state)
-            if state.get("purpose") == "requirement" and outcome["status"] == "done":
-                with (folder / "result.md").open(encoding="utf-8") as result:
-                    decision = result.readline().strip()
-                if decision in {"READY", "ANALYSIS"} and state.get("review_required") and state.get("review_verdict") != "AGREE":
-                    decision = "NEEDS_REVIEW"
-                outcome["handoff_status"] = (
-                    decision if decision in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"}
-                    else "INVALID"
-                )
-                outcome["review_required"] = bool(state.get("review_required")) or decision == "NEEDS_REVIEW"
-            update(job, state, **outcome)
+            count = state.pop("pending_count", 0)
+            if count and outcome["status"] == "done":
+                # 队列只允许尾部追加，持有任务租约时只有本轮能确认这批补充。
+                with pending_lock(job):
+                    notes = pending_notes(job)
+                    update(job, state, **outcome)
+                    write_state(job / "pending.json", notes[count:])
+            else:
+                update(job, state, **outcome)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         update(job, state, status="failed", error=str(exc))
     finally:
         os.close(lease_fd)
+    if os.getenv("DEV_AGENTS_CONTROLLER_BACKEND") and state["status"] in {"done", "failed"}:
+        # 总管已离线时通过本机收件箱提醒，通知失败不改任务结果。
+        import controller_notifications
+        controller_notifications.detached_result(folder, state)
 
 
 def launch():
@@ -1645,6 +1777,7 @@ def main():
     add_task_input(follow_up, pending=True)
     follow_up.add_argument("--timeout", type=positive_integer, help="覆盖原任务超时秒数")
     follow_up.add_argument("--intent", choices=("analysis", "implementation"), help="设置需求续接轮次的授权")
+    follow_up.add_argument("--restore-owner", action="store_true", help="额度恢复后接回原负责人会话")
     follow_up.add_argument("--consultation", help="接回当前方案轮次的独立意见任务 ID")
     follow_up.add_argument("--review-required", action="store_true", help="本次续接须取得独立第二意见")
     follow_up.add_argument("--wait", action="store_true", help="提交后等待本轮结果")
@@ -1654,6 +1787,7 @@ def main():
     waiting = sub.add_parser("pending", help="查看原需求尚未续接的补充")
     waiting.add_argument("id")
     listing = sub.add_parser("list", help="列出本机任务")
+    listing.add_argument("--actionable", action="store_true", help="列出待跟进的需求、评议和实施任务")
     listing.add_argument("--query", help="按任务名、项目、任务 ID 和历史任务书及结果搜索")
     listing.add_argument("--issue", type=positive_integer, help="按仓库和确切 Issue 编号查找需求")
     listing.add_argument("--repo", help="Issue 所属仓库；总管未指定时使用默认项目")
@@ -1710,6 +1844,15 @@ def main():
     elif args.command == "_worker":
         worker(job_directory(args.id), args.lease_fd)
     elif args.command == "list":
+        if args.actionable:
+            from controller_hook import task_snapshot
+            if args.issue or args.repo:
+                raise ValueError("--actionable 可配合 --query 过滤；按 Issue 查找请单独使用 list --issue")
+            records = task_snapshot(actionable=True)
+            if args.query:
+                records = [item for item in records if args.query.casefold() in (item["name"] + item["id"] + item["project"]).casefold()]
+            show(records)
+            return 0
         jobs = [status(p.parent) for p in (ROOT / "jobs").glob("*/state.json")]
         if args.issue is not None:
             repo = git(Path(selected_repo(args.repo)).expanduser().resolve(), "rev-parse", "--show-toplevel")

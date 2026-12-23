@@ -29,7 +29,7 @@ READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
 REMINDER = (
     "你是 Dev-Hub 总管，只接件、识别项目及原需求ID、派活、跟踪、转达结论和核对交付状态。"
     "无论对话多长、用户说你去查或改，新需求交给独立 agy；已有需求按原负责人续接；复杂方案走独立评议，实施/实测/PR 默认交给 Codex；用户点名 Claude、agy 或 Codex 时用 implement --backend 指定。"
-    "业务源码、服务器、DB、GitHub、测试和方案分析由负责人操作。"
+    "业务源码、服务器、DB、GitHub 写操作、测试和方案分析由负责人操作。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
     "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原实施 Agent。"
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
@@ -47,13 +47,15 @@ DENY = (
 )
 
 
-def task_snapshot():
+def task_snapshot(actionable=False):
     records = []
     for path in STATE.glob("jobs/*/state.json"):
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
             queue = path.with_name("pending.json")
             pending = len(json.loads(queue.read_text())) if queue.is_file() else 0
+            if state.get("handoff_status") == "INVALID" and state["status"] == "done":
+                state["status"] = "failed"
             records.append({
                 "id": state["id"], "name": str(state["name"])[:140],
                 "project": Path(state.get("repo", "")).name,
@@ -61,14 +63,57 @@ def task_snapshot():
                 "status": state["status"], "round": state.get("round", 1),
                 "handoff": state.get("handoff_status", ""), "pending": pending,
                 "owner": state.get("prepared_from", state.get("review_of", "")),
+                "review_round": state.get("review_round"), "prepared_round": state.get("prepared_round"),
+                "closed": bool(state.get("delivery_closed") or state.get("delivery_verified")),
+                "failure": state.get("failure_kind"), "analysis_only": state.get("analysis_only", False),
                 "updated": state.get("updated_at", state.get("created_at", "")),
             })
         except (OSError, ValueError, KeyError, TypeError):
             continue
     records.sort(key=lambda item: item["updated"], reverse=True)
-    active = [item for item in records if item["status"] in {"queued", "preparing", "running"} or item["pending"]]
-    recent = [item for item in records if item not in active and item["type"] in {"requirement", "agy"}][:10]
-    return active + recent
+    children = {}
+    for item in records:
+        for key in ("review_round", "prepared_round"):
+            if item[key] is not None:
+                children.setdefault((item["owner"], key, item[key]), item)
+    active, follow, recent = [], [], []
+    for item in records:
+        if item["status"] in {"queued", "preparing", "running"}:
+            active.append(item)
+            continue
+        if item["pending"]:
+            item["next"] = "核对补充后续接"
+        elif item["type"] == "requirement" and not item["closed"]:
+            if item["status"] in {"interrupted", "failed"}:
+                item["next"] = "核对失败现场"
+            elif item["status"] == "done":
+                handoff = item["handoff"]
+                if handoff == "NEEDS_INPUT":
+                    item["next"] = "核对阻断"
+                elif handoff == "NEEDS_REVIEW" or (handoff == "READY" and not item["analysis_only"]):
+                    key = "review_round" if handoff == "NEEDS_REVIEW" else "prepared_round"
+                    child = children.get((item["id"], key, item["round"]))
+                    if not child:
+                        item["next"] = "待评议" if key == "review_round" else "核对授权后实施"
+                    elif not child["closed"] and child["status"] not in {"queued", "preparing", "running"}:
+                        item["child"] = child["id"]
+                        item["updated"] = max(item["updated"], child["updated"])
+                        item["next"] = ("接回意见" if key == "review_round" else "核对交付") if child["status"] == "done" else "核对子任务失败"
+        if "next" in item:
+            follow.append(item)
+        elif item["type"] in {"requirement", "agy"}:
+            recent.append(item)
+    for item in records:
+        for key in ("review_round", "prepared_round", "closed", "analysis_only"):
+            item.pop(key)
+        if not item["failure"]:
+            item.pop("failure")
+    follow.sort(key=lambda item: item["updated"], reverse=True)
+    if actionable:
+        return follow
+    queued = [item for item in follow if item["pending"]]
+    others = [item for item in follow if not item["pending"]]
+    return active + queued + others[:8] + recent[:4]
 
 
 def reminder(payload):
@@ -160,6 +205,45 @@ def github_pr_url(value):
                 url.path)))
 
 
+def github_metadata(argv):
+    # 仅接受显式仓库和结构化状态字段，不允许正文、评论、日志、别名或任意 API。
+    action = tuple(argv[1:3])
+    fields = {
+        "pr": {"number", "title", "url", "state", "isDraft", "mergedAt", "mergeable", "mergeStateStatus",
+               "headRefName", "baseRefName", "headRefOid", "reviewDecision", "statusCheckRollup", "updatedAt"},
+        "issue": {"number", "title", "url", "state", "updatedAt"},
+        "run": {"databaseId", "status", "conclusion", "url", "headSha", "workflowName", "createdAt", "updatedAt"},
+    }
+    if len(action) != 2 or action[0] not in fields or action[1] not in {"list", "view", "checks"}:
+        return False
+    allowed = fields[action[0]]
+    if action[1] == "checks":
+        if action[0] != "pr":
+            return False
+        allowed = {"name", "state", "bucket", "link", "workflow", "startedAt", "completedAt"}
+    options = {}
+    for arg in argv[3:]:
+        if arg in {"-R", "--repo", "--json", "--limit", "--state"}:
+            if options.get("waiting"):
+                return False
+            options["waiting"] = "--repo" if arg == "-R" else arg
+        else:
+            key = options.pop("waiting", "number")
+            if key in options:
+                return False
+            options[key] = arg
+    if "waiting" in options or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", options.get("--repo", "")):
+        return False
+    if "--json" in options and not set(options["--json"].split(",")) <= allowed:
+        return False
+    if action[1] == "list":
+        return ("number" not in options and bool(re.fullmatch(r"[1-9][0-9]?|100", options.get("--limit", "30")))
+                and options.get("--state", "all") in {"all", "open", "closed", "merged"})
+    return ("--state" not in options and "--limit" not in options and
+            bool(re.fullmatch("[1-9][0-9]*", options.get("number", ""))) and
+            ("--json" in options or action[1] == "checks"))
+
+
 def command_arguments(command, cwd=None):
     if not isinstance(command, str):
         return None
@@ -174,6 +258,8 @@ def command_arguments(command, cwd=None):
         if len(argv) < 2 or (argv[1] not in COMMANDS and argv[1:] not in (["--help"], ["-h"])):
             return None
         argv[0] = str(DISPATCHER)
+    elif matches_binary(binary, "gh", shutil.which("gh")) and github_metadata(argv) and shutil.which("gh"):
+        argv[0] = shutil.which("gh")
     elif binary in {"git", "/usr/bin/git"} and repository_metadata(argv):
         argv[0] = "/usr/bin/git"
         argv[2] = str(Path(argv[2]).expanduser()) if argv[2].startswith("~/") else argv[2]
