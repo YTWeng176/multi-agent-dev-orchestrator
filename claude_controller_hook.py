@@ -13,7 +13,7 @@ from pathlib import Path
 
 import controller_hook
 from attachments import human_image_sources, stage_user_image
-from dev_agents_config import DISPATCHER, WORKSPACE, default_project_hint, rule_text
+from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, default_project_hint, rule_text
 import controller_notifications as notifications
 import storage_lifecycle
 
@@ -204,6 +204,11 @@ def main():
     elif event in {'UserPromptSubmit', 'SessionStart'}:
         result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context()}}
         try:
+            if event == "SessionStart" and isinstance(payload.get("session_id"), str):
+                sid = str(uuid.UUID(payload["session_id"]))
+                directory = STATE_DIR / "claude-controllers"
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                (directory / sid).touch(mode=0o600)
             storage_lifecycle.scheduled_maintenance()
         except Exception:
             pass

@@ -1398,7 +1398,40 @@ def launch():
                            env=dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="agy"))
 
 
-def launch_claude():
+def reconnect_claude():
+    """只自动接入经总管启动 Hook 登记的当前工作台会话。"""
+    cli = binary("claude")
+    try:
+        rows = json.loads(subprocess.check_output([cli, "agents", "--json", "--all"],
+                                                  cwd=WORKSPACE, timeout=8, text=True))
+        if not isinstance(rows, list):
+            raise ValueError("会话列表格式无效")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        print("无法获取后台列表，改用前台历史选择。", file=sys.stderr)
+        return launch_claude("")
+    sessions = []
+    for row in rows:
+        if not isinstance(row, dict) or row.get("kind") != "background" or row.get("cwd") != str(WORKSPACE):
+            continue
+        sid = row.get("sessionId")
+        if (not row.get("pid") or row.get("state") == "failed" or not isinstance(sid, str)
+                or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", sid)):
+            continue
+        if (ROOT / "claude-controllers" / sid).is_file():
+            sessions.append(row)
+    if len(sessions) > 1:
+        for i, row in enumerate(sessions, 1):
+            print(i, "".join(c for c in str(row.get("name", "")) if c.isprintable()), row["sessionId"])
+        choice = input("选择总管序号，直接回车查看历史：").strip()
+        if choice and (not choice.isdecimal() or not 1 <= int(choice) <= len(sessions)):
+            raise ValueError("序号无效，未切换会话")
+        sessions = [sessions[int(choice)-1]] if choice else []
+    if sessions:
+        return subprocess.call([cli, "attach", sessions[0]["sessionId"]], cwd=WORKSPACE)
+    return launch_claude("")
+
+
+def launch_claude(resume=None, background=False):
     command = shlex.join([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))])
     handler = {"type": "command", "command": command, "timeout": 10}
     hooks = {event: [{"hooks": [handler]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}
@@ -1408,12 +1441,22 @@ def launch_claude():
     environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude",
                        CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     prompt = controller_rules("claude")
+    options = []
+    if resume is not None:
+        if resume and str(uuid.UUID(resume)) != resume:
+            raise ValueError("请提供完整的 Claude 会话 UUID")
+        if background and not resume:
+            raise ValueError("后台恢复须指定完整会话 ID；前台可使用 --resume 选择")
+        options += ["--resume", resume] if resume else ["--resume"]
+    if background:
+        options.append("--bg")
+    # Claude 仅从 user 来源读取本人已确认的后台权限声明，不能用内联 settings 代替。
     return subprocess.call([binary("claude"), "--model", CLAUDE_CONTROLLER_MODEL,
                             "--effort", CLAUDE_CONTROLLER_EFFORT, "--permission-mode", "bypassPermissions",
                             "--tools", "Bash,Read,TaskOutput,TaskStop,AskUserQuestion",
-                            "--strict-mcp-config", "--setting-sources", "",
+                            "--strict-mcp-config", "--setting-sources", "user",
                             "--settings", json.dumps({"hooks": hooks, "viewMode": "default", "verbose": False}),
-                            "--append-system-prompt", prompt], cwd=WORKSPACE, env=environment)
+                            "--append-system-prompt", prompt, *options], cwd=WORKSPACE, env=environment)
 
 
 def controller_rules(backend=None):
@@ -1770,7 +1813,10 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="个人多 Agent 开发调度。无参数打开 agy，claude 子命令打开 Claude。")
     sub = parser.add_subparsers(dest="command")
-    sub.add_parser("claude", help="打开本机 Claude 开发总管")
+    controller = sub.add_parser("claude", help="打开本机 Claude 开发总管")
+    controller.add_argument("--reconnect", action="store_true", help="接回当前工作台的后台总管，无匹配时选择历史")
+    controller.add_argument("--resume", "-r", nargs="?", const="", metavar="UUID", help="选择或恢复已有总管会话")
+    controller.add_argument("--bg", action="store_true", help="按总管配置在 Claude 原生后台启动")
     for name, (backend, desc) in START_COMMANDS.items():
         item = sub.add_parser(name, help=desc)
         item.add_argument("name", help="中文任务名")
@@ -1859,7 +1905,11 @@ def main():
     if args.command is None:
         return launch()
     if args.command == "claude":
-        return launch_claude()
+        if args.reconnect:
+            if args.resume is not None or args.bg:
+                parser.error("--reconnect 单独使用")
+            return reconnect_claude()
+        return launch_claude(args.resume, args.bg)
     if args.command in START_COMMANDS or args.command in {"resume", "implement", "plan-review"}:
         if args.command in {"start", "ask-agy"} and os.getenv("DEV_AGENTS_CONTROLLER"):
             raise ValueError("主会话先用 prepare 交给独立负责人，再用 implement 派发")
