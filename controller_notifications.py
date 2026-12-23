@@ -1,8 +1,11 @@
 """记录总管的可见消息，并发送本机桌面通知。"""
 
+import base64
 import hashlib
 import fcntl
 import json
+import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -136,7 +139,7 @@ def collect(payload):
     send_desktop(added)
 
 
-def tool_message(payload):
+def tool_message(payload, *, claude=False):
     tool = payload.get("toolCall", {})
     name = tool.get("name")
     if name not in {"ask_user", "ask_user_question", "request_user_input", "notify_user"}:
@@ -153,7 +156,7 @@ def tool_message(payload):
     key = fingerprint(conversation, name, tool.get("id") or payload.get("stepIdx"), body)
     with database() as connection:
         added = remember(connection, conversation, [(key, timestamp(), kind, body)])
-    send_desktop(added)
+    send_desktop(added, claude_session=conversation if claude else None)
 
 
 def detached_result(folder, state):
@@ -173,12 +176,59 @@ def detached_result(folder, state):
             body = f'{state["name"]}（{state["id"]}）第 {state["round"]} 轮回执 {status}，请核对后续步骤。'
             with database() as connection:
                 added = remember(connection, conversation, [(key, timestamp(), "task", body)])
-        send_desktop(added)
+        send_desktop(added, detached=True)
     except (OSError, sqlite3.Error) as exc:
         print(f"离线回执通知失败：{type(exc).__name__}", file=sys.stderr)
 
 
-def send_desktop(messages):
+def attached_iterm(session):
+    """Claude 后台进程的伪终端不是用户窗口。每次按会话重新找前台 attach。"""
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", session):
+        return None
+    rows = subprocess.check_output(
+        ["/bin/ps", "-ww", "-U", str(os.getuid()), "-o", "pid=,pgid=,tpgid=,tty=,args="],
+        timeout=1, text=True, errors="replace")
+    matches = []
+    for line in rows.splitlines():
+        fields = line.split(None, 4)
+        if len(fields) != 5:
+            continue
+        pid, group, foreground, tty, command = fields
+        if group != foreground or not re.fullmatch(r"ttys[0-9]+", tty):
+            continue
+        match = re.fullmatch(r"(?:/[^\n]*/)?claude attach ([0-9a-f-]+)", command.strip())
+        if match and match[1] in (session, session[:8]):
+            matches.append((pid, tty, match[1]))
+    if len(matches) != 1:
+        return None
+    pid, tty, target = matches[0]
+    if target != session:
+        # 旧快捷入口使用短 ID，同前缀不能推断归属。
+        cli = shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+        agents = json.loads(subprocess.check_output([cli, "agents", "--json", "--all"], timeout=2,
+                                                    stderr=subprocess.DEVNULL))
+        if [row.get("sessionId") for row in agents if isinstance(row, dict) and row.get("id") == target] != [session]:
+            return None
+    # 只核对目标进程，不记录其环境。再次确认终端和前台进程组。
+    client = subprocess.check_output(["/bin/ps", "eww", "-p", pid, "-o", "pgid=,tpgid=,tty=,args="],
+                                     timeout=1, text=True, errors="replace").split(None, 3)
+    if (len(client) == 4 and client[0] == client[1] and client[2] == tty
+            and " TERM_PROGRAM=iTerm.app " in client[3] and " ITERM_SESSION_ID=" in client[3]):
+        return "/dev/" + tty
+    return None
+
+
+def iterm_target(session):
+    if session:
+        attached = attached_iterm(session)
+        if attached or os.environ.get("CLAUDE_BG_BACKEND"):
+            return attached
+    if os.environ.get("TERM_PROGRAM") == "iTerm.app" and os.environ.get("ITERM_SESSION_ID"):
+        return os.environ.get("DEV_AGENTS_CONTROLLER_TTY") or "/dev/tty"
+    return None
+
+
+def send_desktop(messages, *, detached=False, claude_session=None):
     if not messages or not SETTINGS.get("desktop_notifications", True):
         return
     kind, body = messages[-1]
@@ -188,6 +238,20 @@ def send_desktop(messages):
         preview = f"{len(messages)} 条新消息 · {preview}"
     try:
         if sys.platform == "darwin":
+            try:
+                tty = None if detached else iterm_target(claude_session)
+                if tty:
+                    title_encoded = base64.b64encode(title.encode("utf-8"))
+                    message_encoded = base64.b64encode(preview.encode("utf-8"))
+                    sequence = b"\x1b]1337;Notification=title=" + title_encoded + b";message=" + message_encoded + b"\x07"
+                    # 写入总管自己的终端，由 iTerm 发送并关联通知；Hook 的 stdout 仍供协议使用。
+                    fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                    with os.fdopen(fd, "wb", buffering=0) as terminal:
+                        if not terminal.isatty() or terminal.write(sequence) != len(sequence):
+                            raise OSError("无法向总管 iTerm 会话发送完整通知")
+                    return
+            except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+                pass  # 客户端退出或终端不可写时，仍投递系统提醒。
             sound = str(SETTINGS.get("notification_sound", "Glass") or "")
             script = '''
 on run argv

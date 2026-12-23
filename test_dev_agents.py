@@ -16,6 +16,74 @@ GIT = "/usr/bin/git"
 
 
 class DevAgentsTest(unittest.TestCase):
+    def test_iterm_controller_launcher_preserves_its_terminal_for_hooks(self):
+        import pty
+
+        self.fake("agy", """
+            import os
+            assert os.environ["DEV_AGENTS_CONTROLLER"] == "1"
+            assert os.environ["DEV_AGENTS_CONTROLLER_TTY"] == os.ttyname(0)
+        """)
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        environment = dict(self.env, TERM_PROGRAM="iTerm.app", ITERM_SESSION_ID="fixture-session",
+                           DEV_AGENTS_CONTROLLER_TTY="stale")
+        result = subprocess.run([sys.executable, str(SCRIPT)], cwd=self.repo, env=environment,
+                                stdin=slave, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+    def test_iterm_notification_uses_the_controller_terminal(self):
+        import base64
+        import pty
+        import select
+        import controller_notifications as notifications
+        from unittest.mock import patch
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        environment = {"TERM_PROGRAM": "iTerm.app", "ITERM_SESSION_ID": "fixture-session",
+                       "DEV_AGENTS_CONTROLLER_TTY": os.ttyname(slave)}
+        with patch.object(notifications.sys, "platform", "darwin"), patch.dict(os.environ, environment), \
+                patch.object(notifications, "SETTINGS", {}), patch.object(notifications.subprocess, "run") as external:
+            notifications.send_desktop([("message", "完成；特殊字符 \x1b [测试]")])
+            external.assert_not_called()
+        self.assertTrue(select.select([master], [], [], 1)[0], "没有收到 iTerm 通知协议")
+        data = os.read(master, 4096)
+        title, message = data.removeprefix(b"\x1b]1337;Notification=title=").removesuffix(b"\x07").split(b";message=")
+        self.assertEqual(base64.b64decode(title).decode(), "开发总管 · 新消息")
+        self.assertEqual(base64.b64decode(message).decode(), "完成；特殊字符 \x1b [测试]")
+
+
+    def test_claude_iterm_reconnect_and_fallback(self):
+        import controller_notifications as n
+        from unittest.mock import patch
+
+        sid = "12345678-1234-1234-1234-123456789abc"
+        old = f"42 42 42 ttys007 /bin/claude attach {sid}"
+        new = f"43 43 43 ttys009 claude attach {sid[:8]}"
+        client = "43 43 ttys009 claude attach 12345678 TERM_PROGRAM=iTerm.app ITERM_SESSION_ID=abc"
+        rows = [{"id": sid[:8], "sessionId": sid}]
+        env = dict(CLAUDE_BG_BACKEND="daemon", TERM_PROGRAM="iTerm.app", ITERM_SESSION_ID="stale",
+                   DEV_AGENTS_CONTROLLER_TTY="/dev/ttys001")
+        with patch.dict(os.environ, env), patch.object(n.subprocess, "check_output") as ps:
+            ps.side_effect = [old, client.replace("ttys009", "ttys007"), new, json.dumps(rows), client]
+            self.assertEqual(n.iterm_target(sid), "/dev/ttys007")
+            self.assertEqual(n.iterm_target(sid), "/dev/ttys009")
+            for replies in ([old + "\n" + new], [old.replace(sid, "87654321")],
+                            [new, json.dumps(rows * 2)], [old, client], [old.replace("42 42 42", "42 42 11")],
+                            [new, json.dumps(rows), client.replace("iTerm.app", "Apple_Terminal")]):
+                ps.side_effect = replies
+                self.assertIsNone(n.iterm_target(sid))
+        with patch.object(n.sys, "platform", "darwin"), patch.object(n, "SETTINGS", {}), \
+                patch.object(n, "iterm_target", side_effect=OSError) as target, patch.object(n.subprocess, "run") as run:
+            n.send_desktop([("question", "确认？")], claude_session=sid)
+            n.send_desktop([("message", "离线")], detached=True)
+            target.assert_called_once_with(sid)
+            self.assertEqual([c.args[0][0] for c in run.call_args_list], ["/usr/bin/osascript"] * 2)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = pathlib.Path(self.temp.name).resolve()
