@@ -463,7 +463,7 @@ def implement(args):
         if plan.get("analysis_only"):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
-            raise ValueError("原需求有待处理补充，请先续接负责人")
+            raise ValueError(f"原需求有待处理补充，请先执行 resume {args.id} --pending --wait 续接负责人")
         if plan.get("review_required") and plan.get("review_verdict") != "AGREE":
             raise ValueError("方案尚未完成交叉讨论，当前需要 NEEDS_REVIEW")
         owner_session = plan.get("session_id")
@@ -547,7 +547,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             raise ValueError("仅可登记原实施工作区当前分支")
         if state.get("worktree"):
             storage.restore_worktree(job, state, git, check_worktree, write_state)
-            check_resume_worktree(state, adopt_branch)
+            adopt_branch = check_resume_worktree(state, adopt_branch, recover_branch=(
+                prepared_round is not None and bool(state.get("prepared_from"))))
         linked_worktree = None
         if state.get("purpose") == "requirement":
             linked_job = ROOT / "jobs" / implementation_id(state["id"])
@@ -561,7 +562,10 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                             implementation = read_state(linked_job)
                             storage.restore_worktree(linked_job, implementation, git, check_worktree, write_state)
                     if linked_worktree.is_dir():
-                        check_resume_worktree(implementation)
+                        # 负责人只读核对实施现场；切换任务分支不应阻止补充方案。
+                        if implementation["repo"] != state["repo"] or not storage.managed_worktree(ROOT, implementation):
+                            raise ValueError("关联实施工作区不属于原需求")
+                        check_worktree(Path(state["repo"]), linked_worktree)
                     else:
                         linked_worktree = None
         if state["status"] in ACTIVE:
@@ -629,7 +633,7 @@ def execution_slot(job):
     yield False
 
 
-def check_resume_worktree(state, adopt_branch=None):
+def check_resume_worktree(state, adopt_branch=None, *, recover_branch=False):
     repo, worktree = Path(state["repo"]), Path(state["worktree"])
     check_worktree(repo, worktree)
     if not state["read_only"]:
@@ -637,7 +641,16 @@ def check_resume_worktree(state, adopt_branch=None):
         if adopt_branch and adopt_branch != branch:
             raise ValueError("登记的分支必须与原工作区当前检出的任务分支完全一致")
         if branch != (adopt_branch or state["branch"]):
-            raise ValueError(f"原工作区分支已变更，任务分支应为 {state['branch']}")
+            task_branch = f"{BRANCH_PREFIX}agent-{state['id']}"
+            if (recover_branch and storage.managed_worktree(ROOT, state)
+                    and (branch == task_branch or branch.startswith((task_branch + "-", task_branch + "/")))
+                    and state.get("base_commit")
+                    and git(worktree, "merge-base", state["base_commit"], "HEAD", missing_ok=True) == state["base_commit"]):
+                # 仅登记同一任务命名空间内、仍沿用原基线的实际分支，不修改 Git。
+                return branch
+            raise ValueError(f"原工作区分支已变更，任务分支应为 {state['branch']}，当前为 {branch or 'detached HEAD'}；"
+                             "核对原任务当前分支后使用 implement --adopt-branch 续接")
+    return adopt_branch
 
 
 def create_worktree(state):
