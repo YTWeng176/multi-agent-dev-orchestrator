@@ -19,7 +19,7 @@
 使用 `~/.local/bin/dev-agents rules` 读取完整流程。工作台 Hook 在模型调用前恢复角色，并在每轮开始读取磁盘上的活动和近期任务，工具调用前执行角色约束。
 
 - 用户要求打开报告、任务书或验收文件时，直接用 `code "<已有文件路径>"`；打开 GitHub PR 页面用 `open "<PR 链接>"`。
-- 新需求用 `prepare "任务名" --text <用户原话> --repo <仓库> --base <基线> --wait` 按总管入口交给独立 agy 或 Claude。只分析加 `--analysis-only`，复杂方案加 `--review-required`。
+- 新需求用 `prepare "任务名" --text <用户原话> --repo <仓库> --base <基线> --wait` 按总管入口交给独立 agy 或 Claude。只分析加 `--analysis-only`，复杂方案加 `--review-required`。 日志、实际数据库、服务与 GitHub/Git 等需命令取证的只读新需求优先指定 `--owner agy`，已有负责人继续原会话。
 - 历史需求用 `list --query <关键词>`、`status <ID>` 和 `result <ID>` 查回原负责人。续接用 `resume <ID> --text <追加需求> --wait`。仍在运行时用 `defer <ID> --text <追加需求>`，完成后查 `pending <ID>`，再用 `resume <ID> --pending --wait`。
 - 方案交叉讨论用 `plan-review`，将意见接回原需求负责人。确认实施授权和方案就绪后使用 `implement <ID> --wait` 派实施 Agent（默认 Codex，用户指定时加 `--backend claude|agy|codex`）。相关任务 ID、原会话和 worktree 都保存在本机。
 - 原实施 Agent 的提交、推送、PR、CI 或评审未完成时，使用 `implement <原需求ID> --continue-delivery --wait` 续接原实施会话。 若工作区已切到任务衍生分支，先续接待补充；实施入口会自动核实并登记同任务且沿用原基线的分支。

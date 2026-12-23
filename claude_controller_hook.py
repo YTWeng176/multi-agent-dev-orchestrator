@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 import controller_hook
-from attachments import human_images, stage_user_image
+from attachments import human_image_sources, stage_user_image
 from dev_agents_config import DISPATCHER, WORKSPACE, default_project_hint, rule_text
 import controller_notifications as notifications
 import storage_lifecycle
@@ -23,7 +23,7 @@ NATIVE_TASK_ROOT = Path("/tmp") / f"claude-{os.getuid()}"
 def context():
     return (
         '你是 Claude 开发总管，仅接件、识别项目及原需求、派发、跟踪和转达。'
-        '新需求用 dev-agents prepare，由独立 Claude 负责；复杂方案由独立 agy 评议，默认 Codex 实施；用户点名 Claude、agy 或 Codex 时，用 implement --backend 指定实施 Agent。需实时 DB 或服务证据时派独立 agy 只读补证，再接回原 Claude。'
+        '新需求默认由独立 Claude 负责；日志告警、实时 DB/生效配置、服务和 GitHub PR/Git 历史等需命令取证的只读新需求优先 prepare --owner agy --analysis-only，主动核实现场。用户指定 Claude 或已有 Claude 负责人时，独立 agy 可并行补证再接回原负责人。复杂方案由另一模型评议，默认 Codex 实施；用户点名实施 Agent 时用 implement --backend 指定。'
         '已有需求沿用原负责人、会话和 worktree。任何业务调查、分析、编码、测试、数据库及 PR 交给负责人。'
         '用户说你去查、你去改即派活。使用 Bash 的 run_in_background 跟踪带 --wait 的调度命令，继续接收用户需求。'
         '读取 Dev-Hub/GEMINI.md 核对项目索引，规则用 dev-agents rules。'
@@ -70,7 +70,7 @@ def attachment_command(command, payload):
     if len(argv) < 2 or argv[1] not in {"prepare", "resume", "defer", "plan-review"}:
         return command if not any(arg == "--attachment" or arg.startswith("--attachment=") for arg in argv) else None
     # 只交接本轮任务书里明确引用的历史用户图片或显式指定的图片。
-    sources = human_images(payload)
+    sources = human_image_sources(payload)
     supplied = []
     index = 2
     while index < len(argv):
@@ -84,7 +84,7 @@ def attachment_command(command, payload):
             else:
                 requested = arg.partition("=")[2]
                 end = index + 1
-            staged = stage_user_image(payload, requested, WORKSPACE)
+            staged = stage_user_image(payload, requested, WORKSPACE, sources)
             if not staged:
                 return None
             supplied.append(staged)
@@ -93,7 +93,7 @@ def attachment_command(command, payload):
         index += 1
     for source in sources:
         if any(source in arg for arg in argv[2:]):
-            staged = stage_user_image(payload, source, WORKSPACE)
+            staged = stage_user_image(payload, source, WORKSPACE, sources)
             if staged:
                 supplied.append(staged)
     for path in dict.fromkeys(supplied):
@@ -111,6 +111,8 @@ def gate(payload):
         command = controller_hook.command_arguments(args.get('command'), payload.get('cwd'))
         if command:
             command = attachment_command(command, payload)
+            if not command:
+                decision['permissionDecisionReason'] = '附件无法核实为当前会话用户提供的图片，请核对用户图片路径并使用 --attachment。'
         if command:
             decision.update(permissionDecision='allow', updatedInput={**args, 'command': command})
     elif name == 'Read':
@@ -125,7 +127,7 @@ def gate(payload):
         decision.update(permissionDecision='allow', updatedInput=args)
     if decision['permissionDecision'] == 'allow':
         decision.pop('permissionDecisionReason', None)
-    elif name == 'Bash':
+    elif name == 'Bash' and decision['permissionDecisionReason'] == controller_hook.DENY:
         decision['permissionDecisionReason'] += ' 请将组合操作拆成单条已许可的调度或 Git 元数据命令。'
     elif name == 'Read':
         decision['permissionDecisionReason'] += ' 可读取当前会话后台输出及用户直接提供的图片；任务内容请用 dev-agents result。'
