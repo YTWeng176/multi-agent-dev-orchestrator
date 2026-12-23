@@ -1253,7 +1253,7 @@ def launch_claude():
 
 def controller_rules(backend=None):
     backend = backend or os.getenv("DEV_AGENTS_CONTROLLER_BACKEND", "agy")
-    routing = ("当前总管是 Claude，新需求交独立 Claude，复杂方案交 agy 评议。"
+    routing = ("当前总管是 Claude，新需求默认交独立 Claude，需实时日志、DB 或 GitHub/Git 命令取证的只读调查优先交 agy，复杂方案交另一模型评议。"
                "使用 Bash 的 run_in_background 后台跟踪带 --wait 的调用。"
                if backend == "claude" else "当前总管是 agy，新需求交独立 agy High，复杂方案交本机 Claude 评议。")
     prompt = routing + "\n\n" + default_project_hint() + "\n\n" + rule_text("controller.md")

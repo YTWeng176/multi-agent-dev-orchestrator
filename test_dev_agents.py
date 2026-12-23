@@ -1132,6 +1132,85 @@ class DevAgentsTest(unittest.TestCase):
             image.unlink()
             self.assertEqual(hook.gate(event("Read", {"file_path": str(image)}))["hookSpecificOutput"]["permissionDecision"], "allow")
 
+    def test_claude_native_pasted_image_companion_is_forwarded(self):
+        import base64
+        import shlex
+        import uuid
+        import claude_controller_hook as hook
+        from unittest.mock import patch
+
+        session, parent, prompt_id = (str(uuid.uuid4()) for _ in range(3))
+        transcript = self.root / (session + ".jsonl")
+        image = self.root / "pasted-image.png"
+        image.write_bytes(b"native screenshot")
+        foreign = self.root / "other.png"
+        foreign.write_bytes(b"unrelated file")
+        human = {"type": "user", "sessionId": session, "uuid": parent, "promptId": prompt_id,
+                 "origin": {"kind": "human"}, "message": {"role": "user", "content": [
+                     {"type": "text", "text": "[Image #1] 排查告警"},
+                     {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                  "data": base64.b64encode(image.read_bytes()).decode()}}
+                 ]}}
+        def companion(path, **changes):
+            return {"type": "user", "sessionId": session, "parentUuid": parent, "promptId": prompt_id,
+                    "isMeta": True, "turnCompanion": True, "rowSource": "local",
+                    "message": {"role": "user", "content": [{"type": "text", "text": f"[Image: source: {path}]"}]},
+                    **changes}
+        transcript.write_text("\n".join(map(json.dumps, [human, companion(image),
+            companion(foreign, promptId=str(uuid.uuid4())),
+            companion(foreign, parentUuid=str(uuid.uuid4())),
+            companion(foreign, rowSource="tool")])))
+        def event(command):
+            return {"tool_name": "Bash", "tool_input": {"command": command}, "session_id": session,
+                    "transcript_path": str(transcript)}
+        with patch.object(hook, "WORKSPACE", self.workspace):
+            command = shlex.join(["dev-agents", "prepare", "告警调查", "--text", "查日志",
+                                  "--attachment", str(image), "--wait"])
+            approved = hook.gate(event(command))["hookSpecificOutput"]
+            self.assertEqual(approved["permissionDecision"], "allow")
+            copied = pathlib.Path(shlex.split(approved["updatedInput"]["command"])[-1])
+            self.assertEqual(copied.read_bytes(), b"native screenshot")
+            self.assertTrue(copied.is_relative_to(self.workspace))
+            image.unlink()
+            repeated = hook.gate(event(command))["hookSpecificOutput"]
+            self.assertEqual(repeated["permissionDecision"], "allow")
+            self.assertEqual(shlex.split(repeated["updatedInput"]["command"])[-1], str(copied))
+            denied = hook.gate(event(command.replace(str(image), str(foreign))))["hookSpecificOutput"]
+            self.assertEqual(denied["permissionDecision"], "deny")
+            self.assertIn("附件无法核实", denied["permissionDecisionReason"])
+
+    def test_claude_native_multiple_images_survive_temp_file_removal(self):
+        import base64
+        import uuid
+        from attachments import stage_user_image
+
+        session, parent, first_meta, second_meta, prompt = (str(uuid.uuid4()) for _ in range(5))
+        transcript = self.root / (session + ".jsonl")
+        a, b, foreign = (self.root / filename for filename in ("a.png", "b.png", "foreign.png"))
+        a.write_bytes(b"first screenshot")
+        b.write_bytes(b"second screenshot")
+        foreign.write_bytes(b"foreign")
+        def native(image):
+            return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                   "data": base64.b64encode(image.read_bytes()).decode()}}
+        def companion(path, predecessor, record_id):
+            return {"type": "user", "sessionId": session, "uuid": record_id,
+                    "parentUuid": predecessor, "promptId": prompt, "isMeta": True,
+                    "turnCompanion": True, "rowSource": "local",
+                    "message": {"role": "user", "content": [
+                        {"type": "text", "text": f"[Image: source: {path}]"}]}}
+        human = {"type": "user", "sessionId": session, "uuid": parent, "promptId": prompt,
+                 "origin": {"kind": "human"}, "message": {"role": "user", "content": [native(a), native(b)]}}
+        transcript.write_text("\n".join(map(json.dumps, [human, companion(a, parent, first_meta),
+            companion(b, first_meta, second_meta), companion(foreign, second_meta, str(uuid.uuid4()))])))
+        payload = {"session_id": session, "transcript_path": str(transcript)}
+        for image in (a, b):
+            copied = pathlib.Path(stage_user_image(payload, str(image), self.workspace))
+            self.assertEqual(copied.read_bytes(), image.read_bytes())
+            image.unlink()
+            self.assertEqual(stage_user_image(payload, str(image), self.workspace), str(copied))
+        self.assertIsNone(stage_user_image(payload, str(foreign), self.workspace))
+
     def test_attachment_continues_original_owner_and_pending_round(self):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
         self.fake("claude", """
