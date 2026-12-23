@@ -79,7 +79,9 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 
 可在本机 settings.json 配置 `default_repo`（目标仓库路径）和 `default_project_name`（对话名称）。总管收到未指明项目的需求时使用该仓库；例如先运行 `dev-agents list --issue 123` 查找既有需求，再运行 `dev-agents prepare "处理 Issue 123" --issue 123 --text "处理 issue123" --wait`。调度器从 GitHub 查询该仓库 Issue 正文并交给负责人，独立保留用户原始授权，供后续方案交接及实施时核对。显式 `--repo` 覆盖默认仓库。
 
-总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知（macOS 原生通知，Linux 使用系统已安装的 `notify-send`）。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，`notification_sound` 控制 macOS 提示音（空字符串为静音）。
+总管发送可见回复或需要用户确认时，工作台 Hook 自动记录消息并触发桌面通知。在 macOS 的 iTerm2 中启动总管时，通知由该终端会话发送，点击通知即可回到对应页签。需在 macOS 系统设置中允许 iTerm2 通知，并在 iTerm2 的终端配置中启用通知。其他 macOS 终端使用系统原生通知，Linux 使用系统已安装的 `notify-send`。消息按照会话及响应去重，历史会话首次启用时只记录后续新增消息。完整消息保留在状态目录的 `notifications.sqlite3`，可以随时查询。配置中的 `desktop_notifications` 控制桌面通知，`notification_preview` 控制预览，iTerm2 通知声音由其系统通知设置控制，`notification_sound` 控制其他 macOS 通知的提示音（空字符串为静音）。
+
+Claude 总管通过 `claude attach` 重连后，新消息和待确认通知跟随当前连接的 iTerm2 页签。无连接、多个连接无法区分或终端写入失败时使用系统通知。先前已发出的通知不会重新绑定。
 
 ### 存储生命周期
 

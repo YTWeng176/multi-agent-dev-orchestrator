@@ -1384,6 +1384,15 @@ def worker(job, lease_fd):
         controller_notifications.detached_result(folder, state)
 
 
+def bind_controller_terminal(environment):
+    environment.pop("DEV_AGENTS_CONTROLLER_TTY", None)
+    if environment.get("TERM_PROGRAM") == "iTerm.app" and environment.get("ITERM_SESSION_ID") and sys.stdin.isatty():
+        try:
+            environment["DEV_AGENTS_CONTROLLER_TTY"] = os.ttyname(sys.stdin.fileno())
+        except OSError:
+            pass
+
+
 def launch():
     binary_path = binary("agy")
     workspace = WORKSPACE
@@ -1392,10 +1401,12 @@ def launch():
     if not hook.get("enabled", True) or not hook.get("PreInvocation") or not hook.get("PreToolUse"):
         raise ValueError("Dev-Hub 总管 Hook 未完整启用")
     storage.scheduled_maintenance()
+    environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="agy")
+    bind_controller_terminal(environment)
     return subprocess.call([binary_path, "--model", CONTROLLER_MODEL,
                             "--prompt-interactive", controller_rules("agy")],
                            cwd=workspace,
-                           env=dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="agy"))
+                           env=environment)
 
 
 def reconnect_claude():
@@ -1440,6 +1451,7 @@ def launch_claude(resume=None, background=False):
     hooks["PermissionRequest"] = [{"matcher": "*", "hooks": [guard]}]
     environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude",
                        CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+    bind_controller_terminal(environment)
     prompt = controller_rules("claude")
     options = []
     if resume is not None:

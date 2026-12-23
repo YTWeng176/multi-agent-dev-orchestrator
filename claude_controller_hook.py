@@ -166,7 +166,7 @@ def record_stop(payload):
     with notifications.database() as connection:
         connection.execute("INSERT OR IGNORE INTO conversations (id) VALUES (?)", (conversation,))
         added = notifications.remember(connection, conversation, [(key, notifications.timestamp(), 'message', body)])
-    notifications.send_desktop(added)
+    notifications.send_desktop(added, claude_session=conversation)
 
 
 def guard_timeout(_signum, _frame):
@@ -192,7 +192,7 @@ def main():
         if payload.get('tool_name') == 'AskUserQuestion' and result['hookSpecificOutput']['permissionDecision'] == 'allow':
             try:
                 notifications.tool_message({'conversationId': payload.get('session_id'), 'toolCall': {
-                    'name': 'ask_user', 'id': payload.get('tool_use_id'), 'args': payload.get('tool_input', {})}})
+                    'name': 'ask_user', 'id': payload.get('tool_use_id'), 'args': payload.get('tool_input', {})}}, claude=True)
             except Exception:
                 pass
     elif event == 'PermissionRequest':
