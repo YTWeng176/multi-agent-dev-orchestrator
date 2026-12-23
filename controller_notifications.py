@@ -1,6 +1,7 @@
 """记录总管的可见消息，并发送本机桌面通知。"""
 
 import hashlib
+import fcntl
 import json
 import shutil
 import sqlite3
@@ -153,6 +154,28 @@ def tool_message(payload):
     with database() as connection:
         added = remember(connection, conversation, [(key, timestamp(), kind, body)])
     send_desktop(added)
+
+
+def detached_result(folder, state):
+    try:
+        with (folder / "watch.lock").open("a") as watch:
+            try:
+                fcntl.flock(watch, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            if (folder / "watched").exists():
+                return
+            conversation = "job-" + state["id"]
+            key = fingerprint(conversation, state["round"], "terminal")
+            status = state.get("handoff_status") or state.get("review_verdict") or state["status"]
+            if state["status"] != "done":
+                status = state["status"]
+            body = f'{state["name"]}（{state["id"]}）第 {state["round"]} 轮回执 {status}，请核对后续步骤。'
+            with database() as connection:
+                added = remember(connection, conversation, [(key, timestamp(), "task", body)])
+        send_desktop(added)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"离线回执通知失败：{type(exc).__name__}", file=sys.stderr)
 
 
 def send_desktop(messages):

@@ -709,7 +709,7 @@ class DevAgentsTest(unittest.TestCase):
             assert sys.argv[sys.argv.index("--model") + 1] == "gemini-4-neon-high"
             if "--conversation" in sys.argv:
                 assert sys.argv[sys.argv.index("--conversation") + 1] == "fixture-owner"
-                assert "补充要求" in prompt
+                assert "补充要求" in prompt or "仅修正上一份回执格式" in prompt
                 if "模拟后台处理" in prompt:
                     time.sleep(2)
                 answer = "READY\\n补充后的任务书"
@@ -1251,6 +1251,150 @@ class DevAgentsTest(unittest.TestCase):
         for command in ("git diff", "dev-agents list && ls", "ssh dev ls"):
             payload["tool_input"]["command"] = command
             self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "deny")
+
+    def test_detached_controller_receives_one_durable_notification(self):
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "agy"
+        config = self.config / "settings.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "desktop_notifications": False}))
+        plan = self.prepare("READY\n回执")
+        self.resume(plan["id"], "补充要求：模拟后台处理")
+        self.wait_for(plan["id"], {"done"})
+        for _ in range(15):
+            messages = json.loads(self.cli("notifications", "--unread"))
+            if messages:
+                break
+            time.sleep(.1)
+        self.assertEqual(len(messages), 1)
+        self.assertIn(plan["id"], messages[0]["body"])
+        self.assertIn("第 2 轮", messages[0]["body"])
+
+    def test_claude_owner_quota_after_read_keeps_session(self):
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
+        self.fake("claude", """
+            import json, sys
+            assert sys.argv[sys.argv.index("--output-format")+1] == "stream-json"
+            assert "--verbose" in sys.argv
+            print(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}))
+            print(json.dumps({"type":"result","result":"You've hit your limit","is_error":True,"session_id":"owner"}))
+            sys.exit(1)
+        """)
+        run = self.invoke("prepare", "额度", "--text", "核对接口", "--wait")
+        self.assertEqual(run.returncode, 1)
+        state = json.loads(run.stdout)
+        self.assertEqual((state["backend"], state["session_id"], state["failure_kind"]), ("claude", "owner", "quota"))
+        self.assertTrue(state["tool_started"])
+        self.assertNotIn("quota_fallback", state)
+
+    def test_claude_quota_falls_back_without_reusing_foreign_session(self):
+        self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
+        self.fake("claude", """
+            import json, sys
+            print(json.dumps({"type":"result","result":"You've hit your limit","is_error":True,"session_id":"orig"}))
+            sys.exit(1)
+        """)
+        plan = self.prepare("READY\n备选接手")
+        self.assertEqual(plan["backend"], "agy")
+        self.assertEqual(plan["quota_fallback"]["session_id"], "orig")
+        self.assertEqual(plan["session_id"], "fixture-owner")
+        explicit = self.invoke("prepare", "指定负责人", "--owner", "claude", "--text", "测试任务", "--wait")
+        self.assertEqual(explicit.returncode, 1)
+        self.assertEqual(json.loads(explicit.stdout)["failure_kind"], "quota")
+
+    def test_review_reuse_scope_reset_and_reconnect(self):
+        plan = self.prepare("NEEDS_REVIEW\n候选方案")
+        self.fake_plan_reviewer("AGREE\n已核对兼容性")
+        cmd = ("plan-review", plan["id"], "--text", "测试任务")
+        first = json.loads(self.cli(*cmd))
+        again = json.loads(self.cli(*cmd, "--wait"))
+        self.assertEqual(first["id"], again["id"])
+        self.assertEqual(json.loads(self.cli(*cmd))["id"], first["id"])
+        self.assertEqual(json.loads(self.cli("list", "--actionable"))[0]["child"], first["id"])
+        self.resume(plan["id"], "补充要求：采纳", "--consultation", first["id"], "--wait")
+        same = self.resume(plan["id"], "补充要求：合并 PR", "--wait")
+        self.assertEqual(same["handoff_status"], "READY")
+        self.assertEqual(same["consultation_id"], first["id"])
+        changed = self.resume(plan["id"], "补充要求：接口变动", "--review-required", "--wait")
+        self.assertEqual(changed["handoff_status"], "NEEDS_REVIEW")
+        self.assertIsNone(changed["review_verdict"])
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+
+    def test_review_budget_never_auto_approves(self):
+        plan = self.prepare("NEEDS_REVIEW\n候选方案")
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n缺少权限检查")
+        for count in (1, 2):
+            review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+            current = self.resume(plan["id"], "补充要求：逐条核实", "--consultation", review["id"], "--wait")
+            self.assertEqual(current["review_count"], count)
+        self.assertEqual(current["handoff_status"], "NEEDS_INPUT")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        self.assertNotEqual(self.invoke("plan-review", plan["id"], "--text", "重复").returncode, 0)
+        fixed = self.resume(plan["id"], "补充要求：已修订权限边界", "--review-required", "--wait")
+        self.assertEqual(fixed["review_count"], 0)
+        self.assertEqual(fixed["handoff_status"], "NEEDS_REVIEW")
+
+    def test_invalid_owner_retries_and_preserves_unprocessed_notes(self):
+        plan = self.prepare("进度\nREADY\n缺少正式回执")
+        self.assertEqual(plan["recovery"]["attempt"], 2)
+        self.cli("defer", plan["id"], "--text", "补充要求：补充第一批")
+        original = (self.bins / "agy").read_text()
+        self.fake("agy", """
+            import json
+            print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-owner","response":"READY"}}))
+        """)
+        failed = self.invoke("resume", plan["id"], "--pending", "--wait")
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(json.loads(failed.stdout)["failure_kind"], "invalid_handoff")
+        self.assertEqual(len(json.loads(self.cli("pending", plan["id"]))), 1)
+        (self.bins / "agy").write_text(original)
+        self.resume(plan["id"], "补充要求：模拟后台处理")
+        self.cli("defer", plan["id"], "--text", "下一批")
+        done = json.loads(self.cli("wait", plan["id"]))
+        self.assertEqual(done["session_id"], plan["session_id"])
+        self.assertEqual([n["text"] for n in json.loads(self.cli("pending", plan["id"]))], ["下一批"])
+
+    def test_owner_quota_preserves_original_session(self):
+        plan = self.prepare("READY\n原任务书")
+        original = (self.bins / "agy").read_text()
+        self.fake("agy", """
+            import json
+            print(json.dumps({"event":"result","result":{"status":"ERROR","conversation_id":"fixture-owner","error":"Individual quota reached"}}))
+        """)
+        self.fake("claude", """
+            import json, sys
+            assert "--resume" not in sys.argv
+            assert "原任务书" in sys.stdin.read()
+            print(json.dumps({"type":"result","result":"READY\\n更新任务书","session_id":"other-owner"}))
+        """)
+        backup = self.resume(plan["id"], "补充要求：先核对", "--wait")
+        self.assertEqual(backup["session_id"], "other-owner")
+        self.assertEqual(backup["quota_fallback"]["session_id"], plan["session_id"])
+        (self.bins / "agy").write_text(original)
+        restored = self.resume(plan["id"], "补充要求：继续", "--restore-owner", "--wait")
+        self.assertEqual(restored["session_id"], plan["session_id"])
+        self.assertEqual(restored["worktree"], plan["worktree"])
+        self.assertIn("更新任务书", (pathlib.Path(plan["run_dir"]) / "round-3/request.md").read_text())
+
+    def test_metadata_both_hooks(self):
+        import controller_hook as shared
+        import claude_controller_hook as hook
+        from unittest.mock import patch
+        with patch.object(shared.shutil, "which", return_value="/usr/bin/gh"):
+            for command, allowed in (
+                ("gh pr view 14 -R owner/repo --json number,state,url", True),
+                ("gh issue view 7168 --repo owner/repo --json title", True),
+                ("gh run list -R owner/repo --limit 5", True),
+                ("gh pr checks 14 -R owner/repo", True),
+                ("gh pr merge 14 -R owner/repo", False),
+                ("gh pr view 14 -R owner/repo --json body", False),
+                ("gh run view 12 -R owner/repo --log", False),
+                ("gh issue view 1 -R owner/repo --json state && gh pr close 1", False),
+                ("gh pr view 14 -R example.com/owner/repo --json state", False),
+            ):
+                payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+                decision = hook.permission_request(payload)["hookSpecificOutput"]["decision"]
+                self.assertEqual(decision["behavior"] == "allow", allowed, command)
+                gate = shared.gate({"toolCall":{"name":"run_command","args":{"CommandLine":command}}})
+                self.assertEqual(gate["decision"] == "allow", allowed, command)
 
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")
