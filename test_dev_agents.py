@@ -839,6 +839,67 @@ time.sleep(0.7)
             done = self.resume(first["id"], "继续", "--wait")
             self.assertEqual((done["status"], done["host"], done["session_id"]), ("done", host, "consult-id"))
 
+    def test_review_timeout_does_not_launch_fallback(self):
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        self.fake("claude", "import time\ntime.sleep(30)")
+        result = self.invoke("plan-review", plan["id"], "--text", "审议", "--timeout", "1", "--wait")
+        failed = json.loads(result.stdout)
+        self.assertEqual((failed["backend"], failed["failure_kind"]), ("claude", "timeout"))
+        self.assertNotIn("recovery", failed)
+
+    def test_conflict_blocks_replay_but_allows_explicit_transfer(self):
+        self.fake("agy", """
+            print('{"event":"init","conversation_id":"first"}')
+            print('{"event":"result","result":{"status":"SUCCESS","response":"不可交接","conversation_id":"second"}}')
+        """)
+        failed = self.invoke("prepare", "冲突", "--owner", "agy", "--text", "原始要求", "--wait")
+        plan = json.loads(failed.stdout)
+        self.assertEqual(plan["failure_kind"], "session_conflict")
+        self.assertNotIn("session_id", plan)
+        self.assertNotEqual(self.invoke("resume", plan["id"], "--text", "继续").returncode, 0)
+        self.fake("codex", """
+            import pathlib, sys
+            prompt = sys.stdin.read()
+            assert "原始要求" in prompt and "不可交接" not in prompt and "resume" not in sys.argv
+            pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("READY\\n接手成功")
+            print('{"type":"thread.started","thread_id":"new-owner"}')
+            print('{"type":"turn.completed"}')
+        """)
+        current = json.loads(self.cli("resume", plan["id"], "--owner", "codex", "--wait"))
+        self.assertEqual(current["worktree"], plan["worktree"])
+        self.assertEqual(current["session_id"], "new-owner")
+
+    def test_checkpoint_write_failure_does_not_stop_worker(self):
+        import runpy
+        monitor = runpy.run_path(str(SCRIPT))["monitor_child"]
+        (self.root / "progress.json").mkdir()
+        log = self.root / "events.log"
+        with log.open("wb") as writer, log.open("rb") as reader, subprocess.Popen(
+            [sys.executable, "-c", "import time;time.sleep(.3)"], stdout=writer, start_new_session=True
+        ) as proc:
+            outcome = monitor(proc, reader, self.root, dict(backend="codex", timeout=5), time.monotonic())
+        self.assertEqual(outcome["status"], "done")
+        self.assertIn("progress_error", outcome)
+
+    def test_failure_after_base_budget_preserves_original_error(self):
+        import runpy
+        api = runpy.run_path(str(SCRIPT))
+        state = dict(backend="codex", id="abc", read_only=False, timeout=1, adaptive_timeout=True,
+                     run_dir=str(self.root), round=1)
+        (self.root / "task.md").write_text("检查预算")
+        self.fake("codex", """
+            import time
+            print('{"type":"thread.started","thread_id":"first"}', flush=True)
+            time.sleep(.65)
+            print('{"type":"item.completed","item":{"type":"agent_message","text":"更新"}}',flush=True)
+            time.sleep(.55)
+            print('{"type":"turn.completed"}')
+        """)
+        api["run_with_recovery"].__globals__["codex_command"] = lambda *args: ([str(self.bins / "codex")], self.repo)
+        outcome = api["run_with_recovery"](self.root, self.root, state)
+        self.assertEqual(outcome["failure_kind"], "no_tools")
+        self.assertFalse((self.root / "attempts").exists())
+
     def test_start_wait_reports_worker_timeout(self):
         self.task.write_text("等待", encoding="utf-8")
         run = self.invoke("start", "超时任务", "-f", str(self.task), "--wait", "--timeout", "1")

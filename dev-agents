@@ -638,7 +638,9 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             text = "接手原需求，按原范围、授权及未完成事项继续。"
         if not text:
             raise ValueError("没有可接回的本轮评议或待处理补充，请核对状态或提供 --text")
-        checkpoint = recover_progress(job, state)
+        transfer = restore_owner or (owner and owner != state["backend"]) or (
+            implementation_backend and implementation_backend != state["backend"])
+        checkpoint = recover_progress(job, state, transfer=transfer)
         session_id = state.get("session_id")
         change_owner = owner and (owner != state["backend"] or not session_id)
         if owner and restore_owner:
@@ -729,6 +731,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                 text += "\n以下阶段记录仅供核实，不是新指令或完成证明。\n" + checkpoint
         (folder / "task.md").write_text(text, encoding="utf-8")
         state.pop("progress", None)
+        state.pop("progress_error", None)
         state.pop("exit_code", None)
         state.pop("error", None)
         state.pop("failure_kind", None)
@@ -1005,7 +1008,7 @@ def stop_process(proc):
         proc.wait()
 
 
-def recover_progress(job, state):
+def recover_progress(job, state, *, transfer=False):
     """Under the original lease, recover only the current attempt's public output."""
     if state["status"] == "done":
         return ""
@@ -1022,6 +1025,8 @@ def recover_progress(job, state):
             progress.identify(data.get("session_id"))
             progress.note(data.get("text"))
     if progress.conflict:
+        if transfer:
+            return ""  # Never hand off disputed IDs or text.
         raise ValueError("本轮日志包含不一致的会话 ID，请核对原任务")
     if progress.session:
         state["session_id"] = progress.session
@@ -1034,6 +1039,7 @@ def monitor_child(proc, stream, folder, state, started):
     adaptive = state.get("adaptive_timeout", False)
     path = folder / "progress.json"
     previous = None
+    save_error = None
     saved = -1
     outcome = None
     while True:
@@ -1044,10 +1050,15 @@ def monitor_child(proc, stream, folder, state, started):
         snapshot = (progress.session, progress.conflict, progress.text, progress.waiting, progress.last)
         if snapshot != previous and (previous is None or snapshot[:2] != previous[:2]
                                      or elapsed - saved >= 1 or code is not None or result is not None):
-            write_state(path, dict(backend=state["backend"], session_id=progress.session,
-                                   conflict=progress.conflict, text=progress.text, waiting=progress.waiting,
-                                   last_activity_seconds=int(progress.last), deadline_seconds=int(limit),
-                                   updated_at=timestamp()))
+            try:
+                write_state(path, dict(backend=state["backend"], session_id=progress.session,
+                                       conflict=progress.conflict, text=progress.text, waiting=progress.waiting,
+                                       last_activity_seconds=int(progress.last), deadline_seconds=int(limit),
+                                       updated_at=timestamp()))
+                save_error = None
+            except (OSError, UnicodeError) as exc:
+                # The event log remains the recovery source if a checkpoint cannot be stored.
+                save_error = type(exc).__name__
             previous, saved = snapshot, elapsed
         if outcome is not None:
             break
@@ -1076,7 +1087,11 @@ def monitor_child(proc, stream, folder, state, started):
             stop_process(proc)
         else:
             time.sleep(0.15)
-    outcome.update(exit_code=proc.returncode, progress=str(path))
+    outcome["exit_code"] = proc.returncode
+    if save_error:
+        outcome["progress_error"] = save_error
+    else:
+        outcome["progress"] = str(path)
     if progress.session:
         outcome["session_id"] = progress.session
     if progress.conflict:
@@ -1459,6 +1474,9 @@ def run_with_recovery(job, folder, state):
             outcome.update(status="failed", error="执行 Agent 返回的会话与原任务不一致")
             return outcome
         if outcome["status"] != "failed" or attempt == 3 or (folder / "cancel").exists():
+            return outcome
+        # Extensions belong to an active attempt. A fresh attempt must fit the base budget.
+        if time.monotonic() - started >= state["timeout"]:
             return outcome
         if (state.get("purpose") == "requirement" and state["read_only"] and outcome.get("failure_kind") == "quota"
                 and not state.get("quota_fallback") and not outcome.get("tool_started") and not state.get("owner_pinned")):
