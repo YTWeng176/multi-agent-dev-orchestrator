@@ -73,3 +73,20 @@ class SessionTest(unittest.TestCase):
                                   capture_output=True, timeout=10)
         self.assertEqual(invoke("/bin/sh", "-c", "test -t 0 && exit 7").returncode, 7)
         self.assertNotEqual(invoke(script, "auth-login", "unknown").returncode, 0)
+
+    def test_only_remove_abandoned_socket(self):
+        import socket
+        with tempfile.TemporaryDirectory(dir="/tmp") as root:
+            path = pathlib.Path(root) / "test"
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(path))
+                server.listen()
+                with self.assertRaises(ValueError):
+                    ssh.clear_stale_socket(path)
+                self.assertTrue(path.is_socket())
+            ssh.clear_stale_socket(path)
+            self.assertFalse(path.exists())
+            path.touch()
+            with self.assertRaises(ValueError):
+                ssh.clear_stale_socket(path)
+            self.assertTrue(path.is_file())

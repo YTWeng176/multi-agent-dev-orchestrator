@@ -1,5 +1,7 @@
 """通过 OpenSSH 主连接复用用户在终端完成的认证，不托管密码。"""
+import fcntl
 import hashlib
+import socket
 import os
 from pathlib import Path
 import re
@@ -53,21 +55,26 @@ def run(settings, root, action, alias, command, keychain=False):
         base.append(f'-oUserKnownHostsFile="{known}"')
     if action == "ssh-logout":
         return subprocess.call([*base, "-O", "exit", target])
-    active = path.is_socket() and subprocess.call(
-        [*base, "-O", "check", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    def active():
+        return path.is_socket() and subprocess.call(
+            [*base, "-O", "check", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+
     if action == "ssh-login":
-        if active:
-            print("已有可用 SSH 主连接")
-            return 0
-        if keychain:
-            if sys.platform != "darwin":
-                raise ValueError("--keychain 仅适用于 macOS 的 SSH 私钥口令")
-            base.append("-oUseKeychain=yes")
-        status = subprocess.call([*base, "-MNf", "-oControlPersist=30m", "-oServerAliveInterval=30",
-                                  "-oNumberOfPasswordPrompts=1", target],
-                                 env=dict(os.environ, SSH_ASKPASS_REQUIRE="never"))
-        return status or subprocess.call([*base, "-O", "check", target])
-    if not active:
+        with (directory / (path.name + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if active():
+                print("已有可用 SSH 主连接")
+                return 0
+            clear_stale_socket(path)
+            if keychain:
+                if sys.platform != "darwin":
+                    raise ValueError("--keychain 仅适用于 macOS 的 SSH 私钥口令")
+                base.append("-oUseKeychain=yes")
+            status = subprocess.call([*base, "-MNf", "-oControlPersist=30m", "-oServerAliveInterval=30",
+                                      "-oNumberOfPasswordPrompts=1", target],
+                                     env=dict(os.environ, SSH_ASKPASS_REQUIRE="never"))
+            return status or subprocess.call([*base, "-O", "check", target])
+    if not active():
         raise ValueError(f"没有有效的 SSH 主连接，请在本机终端运行 dev-agents ssh-login {alias} 后续接原任务")
     # check 和打开通道之间可能断线，禁止 SSH 自动回退到新的 TCP 登录。
     options = ["-oBatchMode=yes", "-oProxyCommand=/usr/bin/false", "-oControlMaster=no"]
@@ -113,3 +120,27 @@ def terminal_command(command):
         import shlex
         os.execv("/usr/bin/script", ["script", "-qec", "exec " + shlex.join(command), "/dev/null"])
     raise ValueError("tty 仅支持 macOS 和 Linux")
+
+def clear_stale_socket(path):
+    if not os.path.lexists(path):
+        return
+    if path.is_symlink() or not path.is_socket() or path.stat().st_uid != os.getuid():
+        raise ValueError("控制路径被占用，未覆盖现有文件")
+    original = path.stat()
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(2)
+        try:
+            probe.connect(str(path))
+        except ConnectionRefusedError:
+            if os.path.samestat(original, path.lstat()):
+                path.unlink()
+                return
+    raise ValueError("控制连接状态不明确，未启动重复登录")
+
+
+def optional(loader, *args):
+    try:
+        return loader(*args)
+    except ValueError as exc:
+        print(f"跳过无效的可选登录配置：{exc}", file=sys.stderr)
+        return {}

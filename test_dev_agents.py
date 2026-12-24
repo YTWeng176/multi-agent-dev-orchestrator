@@ -2234,6 +2234,16 @@ class DevAgentsTest(unittest.TestCase):
         state = json.loads(self.cli("ask-claude", "咨询", "-f", str(self.task), "--wait"))
         self.assertEqual(state["host"], "local")
         self.assertIn("咨询结果", self.cli("result", state["id"]))
+        self.assertNotIn("TTY 菜单", pathlib.Path(state["run_dir"], "request.md").read_text())
+
+    def test_bad_login_config_does_not_break_owner(self):
+        config = self.config / "settings.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), ssh_targets={"bad": {}},
+                                          terminal_logins={"bad": ["relative"]})))
+        job = self.start("独立取证", "测试", "--read-only", "--wait")
+        self.assertEqual(job["status"], "done")
+        self.assertIn("TTY 菜单", pathlib.Path(job["run_dir"], "request.md").read_text())
+        self.assertNotEqual(self.invoke("ssh", "bad", "true").returncode, 0)
 
     def test_claude_sends_prompt_via_stdin_when_remote_is_selected(self):
         self.fake("ssh", """

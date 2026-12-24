@@ -851,7 +851,7 @@ def claude_evidence_options(state):
         protected.append(state["implementation_worktree"])
     sandbox = {"enabled": True, "failIfUnavailable": True, "allowUnsandboxedCommands": False,
                "filesystem": {"denyWrite": protected}, "network": {"allowedDomains": ["*"]}}
-    sockets = [str(entry[2]) for entry in ssh_sessions.targets(SETTINGS, ROOT).values()]
+    sockets = [str(entry[2]) for entry in ssh_sessions.optional(ssh_sessions.targets, SETTINGS, ROOT).values()]
     if sockets and sys.platform == "darwin":
         sandbox["network"]["allowUnixSockets"] = sockets
     if sys.platform == "darwin":
@@ -1048,8 +1048,11 @@ def run_child(job, state, argv, worktree, recovery_note=""):
             "若有会影响实施的未决问题，第一行写 CHANGES_REQUIRED；可接受才写 AGREE。"
             "下一行起写依据及需修改的条目，不加代码围栏。\n\n" + prompt
         )
-    if state.get("host", "local") == "local" and worktree and (state.get("read_only") or state.get("prepared_from")):
-        logins = ssh_sessions.login_commands(SETTINGS)
+    shell_capable = state["backend"] != "claude" or not state.get("read_only", True) or (
+        "--tools" in argv and "Bash" in argv[argv.index("--tools") + 1].split(","))
+    if (shell_capable and state.get("host", "local") == "local" and worktree
+            and (state.get("read_only") or state.get("prepared_from"))):
+        logins = ssh_sessions.optional(ssh_sessions.login_commands, SETTINGS)
         prompt = (f"普通非敏感 TTY 菜单可用 {shlex.quote(str(SCRIPT))} tty 命令 参数，输出会记录。"
                   "若 openpty 被拒，报告给总管改由原需求只读 Codex 补证，禁止退出沙箱。SSH 菜单优先直接复用主连接。"
                   "密码、验证码、浏览器登录必须留给用户本人终端，禁止写入任务或日志。"
@@ -1057,7 +1060,7 @@ def run_child(job, state, argv, worktree, recovery_note=""):
         if logins:
             prompt = (f"已登记本人终端登录入口：{', '.join(logins)}。需要时提示用户运行 "
                       "~/.local/bin/dev-agents auth-login <别名>，登录后续接原任务。\n" + prompt)
-        aliases = ssh_sessions.targets(SETTINGS, ROOT)
+        aliases = ssh_sessions.optional(ssh_sessions.targets, SETTINGS, ROOT)
         if aliases:
             prompt = (f"已登记 SSH 别名：{', '.join(aliases)}。仅在用户授权且目标匹配时，用 "
                       f"{shlex.quote(str(SCRIPT))} ssh <别名> [只读远端命令] 复用本机登录；"
