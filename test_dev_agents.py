@@ -1442,7 +1442,7 @@ class DevAgentsTest(unittest.TestCase):
             result = self.resume(plan["id"], "补充要求：转述评议", "--review-required", *flags, "--wait")
             self.assertEqual(result["consultation_id"], review["id"])
             self.assertEqual(result["review_count"], count)
-        self.assertEqual(result["handoff_status"], "NEEDS_INPUT")
+        self.assertEqual(result["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
     def test_explicit_agree_binds_current_round_despite_repeated_flag(self):
@@ -1494,12 +1494,41 @@ class DevAgentsTest(unittest.TestCase):
             review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
             current = self.resume(plan["id"], "补充要求：逐条核实", "--consultation", review["id"], "--wait")
             self.assertEqual(current["review_count"], count)
-        self.assertEqual(current["handoff_status"], "NEEDS_INPUT")
+        self.assertEqual(current["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
-        self.assertNotEqual(self.invoke("plan-review", plan["id"], "--text", "重复").returncode, 0)
-        fixed = self.resume(plan["id"], "补充要求：已修订权限边界", "--review-required", "--wait")
-        self.assertEqual(fixed["review_count"], 0)
-        self.assertEqual(fixed["handoff_status"], "NEEDS_REVIEW")
+        self.assertTrue(pathlib.Path(current["result"]).read_text().startswith("NEEDS_REVIEW\n"))
+        self.fake_plan_reviewer("AGREE\n核实修订后的权限边界")
+        third = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+        self.assertNotEqual(self.invoke("resume", plan["id"], "--user-decision", "--text", "不可跳过").returncode, 0)
+        fixed = self.resume(plan["id"], "补充要求：已修订权限边界", "--consultation", third["id"], "--wait")
+        self.assertEqual((fixed["review_count"], fixed["handoff_status"]), (3, "READY"))
+
+    def test_user_decision_resumes_reviewed_scope_only(self):
+        plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
+        cmd = ("resume", plan["id"], "--user-decision", "--text", "补充要求：仅授权阶段一", "--wait")
+        self.assertNotEqual(self.invoke(*cmd).returncode, 0)
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n阶段二待定")
+        for _ in range(2):
+            review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+            self.resume(plan["id"], "补充要求：核实", "--consultation", review["id"], "--wait")
+        # 兼容旧调度器在第二轮强制留下的状态。
+        state_path = pathlib.Path(plan["run_dir"]) / "state.json"
+        state = json.loads(state_path.read_text())
+        state["handoff_status"] = "NEEDS_INPUT"
+        state_path.write_text(json.dumps(state))
+        self.assertNotEqual(self.invoke(*cmd, "--review-required").returncode, 0)
+        decided = json.loads(self.cli(*cmd))
+        self.assertEqual(decided["review_verdict"], "CHANGES_REQUIRED")
+        self.assertEqual(decided["decision_round"], decided["round"])
+        self.assertEqual(decided["session_id"], plan["session_id"])
+        self.assertEqual(decided["worktree"], plan["worktree"])
+        self.assertEqual(decided["handoff_status"], "READY")
+        impl = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual(impl["prepared_round"], decided["round"])
+        changed = self.resume(plan["id"], "补充要求：新增阶段二", "--review-required", "--wait")
+        self.assertNotIn("decision_round", changed)
+        self.assertEqual(changed["handoff_status"], "NEEDS_REVIEW")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
     def test_invalid_owner_retries_and_preserves_unprocessed_notes(self):
         plan = self.prepare("进度\nREADY\n缺少正式回执")
