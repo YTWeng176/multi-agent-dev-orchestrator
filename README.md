@@ -21,7 +21,7 @@ flowchart TD
 
 - 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色；`PreToolUse` Hook 约束总管的工具操作。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
 - 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
-- 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，取得同意后再派实施。同稿复用评议，同范围保留同意，实质修订用 `--review-required`。两轮未解决则列明阻断，不自动放行。
+- 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，同稿复用评议，实质修订用 `--review-required`。通常一至两轮，次数只作提醒。收到独立同意，或对已接回的阻断意见取得用户明确决定（`resume <原需求ID> --user-decision --text "用户原话及范围" --wait`）后，由原负责人核对并返回 READY 才能实施。决定只覆盖本轮，不替代实际授权、验收或 PR 评审。
 - 断线后用 `dev-agents list --actionable` 核对待办，补充在成功回执后确认。只读负责人额度异常的切换与原会话恢复见 [总管规则](controller.md#断线与失败恢复)。
 - 每个开发任务以明确 Git 提交为基线，通过独立 worktree 隔离。默认可同时运行 20 个任务，名额在本机共享。
 
@@ -55,8 +55,11 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 
 | 命令 | 用途 |
 | --- | --- |
+| `dev-agents prepare "调查" --owner codex --analysis-only --text "查明原因" --wait` | 负责人可选 agy、codex、claude，未指定时按总管默认分工。只读环境不保证网络可用。 |
+| `dev-agents resume <需求ID> --owner codex --wait` | 原负责人额度不足等情况可原地换人，交接目标、历史回执和补充。保留各自会话及同一工作区。 |
+| `dev-agents implement <需求ID> --backend codex --pr-reviewer claude --wait` | 实施与独立 PR 评审首选均可指定三者之一，受项目规则约束。更换评审首选时续接原交付。 |
 | `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立需求负责人承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
-| `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy → Claude，Claude → agy）；可指定 `--reviewer codex`。 |
+| `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy 或 Codex → Claude，Claude → agy）；可指定 `--reviewer`，可选 agy、codex、claude。 |
 | `dev-agents resume <原需求ID> --wait` | 优先续接排队补充，否则接回当前草案唯一有效评议。多份意见用 `--consultation <评议ID>` 指定；显式接回时重复标记不重置计数。 |
 | `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。实质变化加 `--review-required`，不要附上旧评议。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |
