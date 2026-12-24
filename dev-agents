@@ -1051,6 +1051,7 @@ def run_child(job, state, argv, worktree, recovery_note=""):
     if state.get("host", "local") == "local" and worktree and (state.get("read_only") or state.get("prepared_from")):
         logins = ssh_sessions.login_commands(SETTINGS)
         prompt = (f"普通非敏感 TTY 菜单可用 {shlex.quote(str(SCRIPT))} tty 命令 参数，输出会记录。"
+                  "若 openpty 被拒，报告给总管改由原需求只读 Codex 补证，禁止退出沙箱。SSH 菜单优先直接复用主连接。"
                   "密码、验证码、浏览器登录必须留给用户本人终端，禁止写入任务或日志。"
                   "缺少交互输入或 BatchMode 被拒无法证明凭据失效。\n" + prompt)
         if logins:

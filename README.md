@@ -151,7 +151,7 @@ python3 -m unittest -q test_dev_agents
 
 ## 后台终端与登录
 
-普通非敏感交互可以用 `dev-agents tty /usr/bin/tty`。macOS 和 Linux 需要系统的 script 工具。它为子进程分配伪终端，保持原沙箱，任务输出仍进入日志。禁止通过此入口提交密码、令牌或验证码。
+普通非敏感交互可以用 `dev-agents tty /usr/bin/tty`。macOS 和 Linux 需要系统的 script 工具。它为子进程分配伪终端，保持原沙箱，任务输出仍进入日志。禁止通过此入口提交密码、令牌或验证码。macOS 上 Claude 只读沙箱会拦截本地 openpty，需本地伪终端时用只读 Codex 补证。SSH 菜单使用远端终端，无需本地 tty 包装。
 
 登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
 

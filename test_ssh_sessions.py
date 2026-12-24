@@ -64,3 +64,12 @@ class SessionTest(unittest.TestCase):
                     argv = call.call_args_list[0].args[0]
                     self.assertEqual("-oUseKeychain=yes" in argv, enabled)
                     self.assertIn("-oStrictHostKeyChecking=yes", argv)
+
+    def test_tty_and_login_separation(self):
+        import subprocess
+        script = pathlib.Path(__file__).with_name("dev-agents")
+        def invoke(*args):
+            return subprocess.run([script, "tty", *args], stdin=subprocess.DEVNULL,
+                                  capture_output=True, timeout=10)
+        self.assertEqual(invoke("/bin/sh", "-c", "test -t 0 && exit 7").returncode, 7)
+        self.assertNotEqual(invoke(script, "auth-login", "unknown").returncode, 0)
