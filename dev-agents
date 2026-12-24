@@ -802,11 +802,12 @@ def codex_command(folder, state, resume_session=None):
     # Codex CLI 0.179.0 的 exec 未把顶层 -a 传递到实际会话。
     # 在新建和续接的子命令中显式设置现有无人值守审批策略。
     approval = ["-c", 'approval_policy="never"']
-    # 旧 -s / sandbox_mode 优先于权限配置，不能混用。仅取证进程隔离用户旧配置。
     if state["read_only"]:
-        policy = ["--ignore-user-config", "-c", 'default_permissions="dev_agents_evidence"',
-                  "-c", 'permissions.dev_agents_evidence.filesystem={":root"="read"}',
-                  "-c", "permissions.dev_agents_evidence.network.enabled=true"]
+        # CLI 按键合并同名权限表。每次独立命名，避免继承个人配置中的可写路径。
+        profile = "dev_agents_evidence_" + uuid.uuid4().hex
+        policy = ["-c", f'default_permissions="{profile}"',
+                  "-c", f'permissions.{profile}.filesystem={{":root"="read"}}',
+                  "-c", f"permissions.{profile}.network.enabled=true"]
     output = ["--json", "-o", str(folder / "result.md")]
     if resume_session or (state.get("round", 1) > 1 and state.get("session_id")):
         check_resume_worktree(state)
