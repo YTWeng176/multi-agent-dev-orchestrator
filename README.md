@@ -148,3 +148,20 @@ python3 -m unittest -q test_dev_agents
 协作思路参考 Lucas 的 [tiny-agent-team](https://github.com/qinshimeng18/tiny-agent-team)。Multi-Agent Dev Orchestrator 进一步实现了专职总管、需求与实施会话关联以及持久化派活状态。
 
 [MIT 许可证](LICENSE)。
+
+## 后台终端与登录
+
+普通非敏感交互可以用 `dev-agents tty /usr/bin/tty`。macOS 和 Linux 需要系统的 script 工具。它为子进程分配伪终端，保持原沙箱，任务输出仍进入日志。禁止通过此入口提交密码、令牌或验证码。
+
+登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
+
+```json
+{
+  "terminal_logins": {"github": ["/opt/homebrew/bin/gh", "auth", "login", "--web", "--skip-ssh-key"]},
+  "ssh_targets": {"office": {"host": "bastion.example.org", "port": 22, "user": "reader"}}
+}
+```
+
+- 用户 → `dev-agents auth-login github` → 工具原生登录 → 通知总管续接原任务。命令只接受预先登记的固定参数和绝对路径，由用户审查并维护。调度器不捕获登录输入输出。登录状态由工具管理，确认其使用系统凭据存储，注意工具自身的明文回退策略。
+- 用户 → `dev-agents ssh-login office` → SSH 主连接 → 原任务用 `dev-agents ssh office hostname`，菜单模式省略远端命令。先通过可信渠道核对主机指纹并登记到 known_hosts，配置目录下的 ssh_known_hosts 可替代用户文件。忽略用户 SSH 配置。macOS 可选 `--keychain` 使用系统 SSH 的私钥口令管理，不保存堡垒机账号密码或验证码。
+- 主连接空闲 30 分钟自动退出，可用 `dev-agents ssh-logout office` 主动关闭。失效后任务不会自动重新认证。服务端需支持连接复用。套接字按本机用户和目标隔离，同用户下的进程可共享，不能隔离不同任务。仅使用已授权的最小权限账号，本机只读沙箱不限制远端写入。不要将凭据放进配置、命令参数或聊天。终端检查用于防误操作，不能抵御同用户恶意进程。
