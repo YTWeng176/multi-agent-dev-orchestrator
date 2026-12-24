@@ -971,6 +971,10 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertEqual(state[key], first[key])
         self.assertEqual(third["session_id"], first["session_id"])
         self.assertEqual(third["implementation_sessions"]["agy"], second["session_id"])
+        pinned = json.loads(self.cli("implement", plan["id"], "--backend", "agy", "--pr-reviewer", "codex", "--wait"))
+        self.assertEqual(pinned["pr_reviewer"], "codex")
+        switched = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
+        self.assertEqual(switched["pr_reviewer"], "codex")
 
     def test_claude_implementation_reuses_scoped_node_dependencies_and_path(self):
         for name in ("app", "other"):
@@ -1502,6 +1506,29 @@ class DevAgentsTest(unittest.TestCase):
         self.assertNotEqual(self.invoke("resume", plan["id"], "--user-decision", "--text", "不可跳过").returncode, 0)
         fixed = self.resume(plan["id"], "补充要求：已修订权限边界", "--consultation", third["id"], "--wait")
         self.assertEqual((fixed["review_count"], fixed["handoff_status"]), (3, "READY"))
+
+    def test_owner_transfer_waits_then_keeps_agreement(self):
+        plan = self.prepare("NEEDS_REVIEW\n待评议草稿")
+        self.fake("claude", """
+            import json, time
+            time.sleep(2)
+            print(json.dumps([{"type":"result","result":"AGREE\\n审查依据","session_id":"review"}]))
+        """)
+        self.fake("codex", """
+            import json, pathlib, sys
+            assert "审查依据" in sys.stdin.read()
+            pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("READY\\n已核对")
+            print(json.dumps({"type":"thread.started","thread_id":"new-owner"}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "检查"))
+        args = ("resume", plan["id"], "--owner", "codex", "--wait")
+        self.assertIn("评议尚在运行", self.invoke(*args).stderr)
+        self.cli("wait", review["id"])
+        current = json.loads(self.cli(*args))
+        self.assertEqual(current["consultation_id"], review["id"])
+        self.assertEqual(current["handoff_status"], "READY")
+        self.assertEqual(current["review_verdict"], "AGREE")
 
     def test_assign_codex_owner_switch_and_restore(self):
         self.env.update(DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude")

@@ -201,8 +201,6 @@ def resume_with_pending(args):
         text = "\n\n".join(note["text"] for note in notes)
         if args.text is not None or args.file is not None:
             text = "\n\n".join(filter(None, (text, input_text(args))))
-        if args.owner and not text and not (args.user_decision or args.intent or args.attachment or args.restore_owner):
-            text = "接手原需求，按原范围、授权及未完成事项继续。"
         if not text and (args.attachment or args.intent or args.restore_owner):
             raise ValueError("附件、授权变更或切回负责人时请说明本次补充")
         state = resume_job(job, text, args.timeout, intent=args.intent,
@@ -532,7 +530,7 @@ def implement(args):
                 raise ValueError("实施任务已被占用")
             selected = args.backend or state["backend"]
             switching = selected != state["backend"]
-            changing_reviewer = args.pr_reviewer and args.pr_reviewer != state.get("pr_reviewer")
+            changing_reviewer = args.pr_reviewer and (not state.get("pr_reviewer_pinned") or args.pr_reviewer != state.get("pr_reviewer"))
             if state["prepared_round"] == plan_round and not (args.continue_delivery or switching or changing_reviewer):
                 if args.adopt_branch:
                     raise ValueError("同一轮交付续接请同时使用 --continue-delivery")
@@ -566,6 +564,7 @@ def implement(args):
             worktree=str(ROOT / "worktrees" / job_id), branch=f"{BRANCH_PREFIX}agent-{job_id}",
             read_only=False, prepared_from=args.id, prepared_round=plan_round,
             owner_session=owner_session, controller_backend=plan.get("controller_backend", plan["backend"]),
+            pr_reviewer_pinned=bool(args.pr_reviewer),
             pr_reviewer=args.pr_reviewer or implementation_reviewer(selected, plan.get("controller_backend", plan["backend"])),
         )
         return enqueue(state, brief, plan.get("attachments", []))
@@ -616,6 +615,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                 review_required = False
                 text = text or "逐项核对独立意见与补充要求，在原授权范围内收敛。实质变化须重新评议。"
                 text += f"\n\n## 本轮已核对的独立意见\n\n{feedback}"
+        if owner and not text:
+            text = "接手原需求，按原范围、授权及未完成事项继续。"
         if not text:
             raise ValueError("没有可接回的本轮评议或待处理补充，请核对状态或提供 --text")
         session_id = state.get("session_id")
@@ -687,13 +688,14 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             if session_id:
                 sessions[state["backend"]] = session_id
             state.update(backend=implementation_backend, implementation_sessions=sessions,
-                         controller_backend=controller_backend,
-                         pr_reviewer=implementation_reviewer(implementation_backend, controller_backend))
+                         controller_backend=controller_backend)
+            if not state.get("pr_reviewer_pinned"):
+                state["pr_reviewer"] = implementation_reviewer(implementation_backend, controller_backend)
             state.pop("session_id", None)
             if sessions.get(implementation_backend):
                 state["session_id"] = sessions[implementation_backend]
         if pr_reviewer:
-            state["pr_reviewer"] = pr_reviewer
+            state.update(pr_reviewer=pr_reviewer, pr_reviewer_pinned=True)
         number = state.get("round", 1) + 1
         folder = job / f"round-{number}"
         # 保留上次在写入任务书后、提交后台进程前中断的文件。
