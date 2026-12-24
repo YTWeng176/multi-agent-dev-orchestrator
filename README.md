@@ -27,7 +27,7 @@ flowchart TD
 
 ## 安装
 
-需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 用于 Claude 总管、独立需求负责人或独立方案评议。如需要远程 Claude，还需要 SSH 访问对应主机。
+需要 macOS 或 Linux、Python 3.9+、Git，以及已安装和完成登录的 agy、Codex CLI。Claude Code 用于 Claude 总管、独立需求负责人或独立方案评议。Linux 上的本机 Claude 联网命令依赖原生沙箱，请先安装 bubblewrap 和 socat，沙箱不可用时禁止执行。这里只读限制针对本机文件，远端写权限须通过凭据单独控制。如需要远程 Claude，还需要 SSH 访问对应主机。
 
 ```bash
 git clone https://github.com/YTWeng176/multi-agent-dev-orchestrator.git
@@ -55,7 +55,7 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 
 | 命令 | 用途 |
 | --- | --- |
-| `dev-agents prepare "调查" --owner codex --analysis-only --text "查明原因" --wait` | 负责人可选 agy、codex、claude，未指定时按总管默认分工。本机只读负责人可联网取证。 |
+| `dev-agents prepare "调查" --owner codex --analysis-only --text "查明原因" --wait` | 负责人可选 agy、codex、claude，未指定时按总管默认分工。本机 Codex 和 Claude 只读负责人可联网取证。 |
 | `dev-agents resume <需求ID> --owner codex --wait` | 原负责人额度不足等情况可原地换人，交接目标、历史回执和补充。保留各自会话及同一工作区。 |
 | `dev-agents implement <需求ID> --backend codex --pr-reviewer claude --wait` | 实施与独立 PR 评审首选均可指定三者之一，受项目规则约束。更换评审首选时续接原交付。 |
 | `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立需求负责人承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
@@ -129,11 +129,11 @@ dev-agents run-heavy -- python3 package.py
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 
-Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管使用调度 Hook 与明确工具清单，权限校验异常或超时返回阻断；本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施采用 `auto` 模式，只读任务沿用 plan 并允许读取目标仓库。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
+Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管使用调度 Hook 与明确工具清单，权限校验异常或超时返回阻断；本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施沿用 `accept-edits`，只读任务沿用 plan。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
 
 联网不代表授权外部写入。只读任务禁止更改远端数据、提交评论或传出凭据。文件沙箱不能阻止远程写操作，建议使用只读凭据。总管分工、生产操作授权和独立评审不变。
 
-Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用联网的只读文件权限配置（本机验证 CLI 0.179.0）。取证进程使用 `--ignore-user-config`，避免旧 sandbox_mode 覆盖权限，个人模型、MCP 等配置也不加载。请用已登录的 CLI。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
+Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略，覆盖 Git worktree 背后的共享 Git 元数据、网络推送、PR 和独立评审编排。实施任务的系统命令具备当前用户的本机权限，适用于已授权的开发交付。独立只读 Codex 使用联网的只读文件权限配置（本机验证 CLI 0.179.0）。取证进程使用 `--ignore-user-config`，避免旧 sandbox_mode 覆盖权限，个人模型、服务端点、认证存储与 MCP 等设置也不加载。依赖自定义服务的项目应先确认 CLI 默认服务可接收任务数据。请用已登录的 CLI。如需启用更严格的实施沙箱，可将本机 settings.json 的 `codex_implementation_sandbox` 设为 `workspace-write`；Git 元数据或网络可能需要另行配置权限。权限配置对新任务和原会话续接均生效。
 
 调度器在 `codex exec` 和 `codex exec resume` 各自的子命令中显式设置审批策略，避免 CLI 版本差异导致后台任务仍需人工审批。实施轮次正常退出却没有工具执行回执时，调度器自动续接原实施会话与 worktree，每轮最多恢复两次。人工审批警告、缺少结束事件等需先核对的异常保留失败状态和现场。方案评议要求明确结论及依据，兼容 `APPROVED` 与 `AGREE`；本机 Claude 直接收到当前草案正文，评议失败或输出未执行的工具调用时自动切换独立只读 Codex；独立咨询遇到未执行的工具调用时重新请求有效文字结论。无效的 Codex 评议也可在原只读会话自动修正。原任务 ID、方案轮次与失效尝试的日志保留，`status` 中的 `recovery` 记录恢复原因及日志路径，历史尝试日志随任务保留策略压缩。
 

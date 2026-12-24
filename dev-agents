@@ -825,7 +825,7 @@ def codex_command(folder, state, resume_session=None):
 
 
 def agy_command(state, resume_session=None):
-    argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan" if state["read_only"] else "auto",
+    argv = [binary("agy"), "--model", ANALYSIS_MODEL, "--mode", "plan" if state["read_only"] else "accept-edits",
             "--input-format", "stream-json", "--output-format", "stream-json", "--print="]
     worktree = state.get("worktree")
     if resume_session or state["round"] > 1 or state.get("quota_fallback"):
@@ -837,8 +837,6 @@ def agy_command(state, resume_session=None):
             argv.extend(["--add-dir", state["implementation_worktree"]])
     elif worktree:
         create_worktree(state)
-    if state["read_only"] and worktree and state.get("repo"):
-        argv.extend(["--add-dir", state["repo"]])
     if state.get("attachments"):
         argv.extend(["--add-dir", str(Path(state["run_dir"]) / "attachments")])
     return argv, worktree or state["repo"]

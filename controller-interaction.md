@@ -10,5 +10,5 @@
 - 用户明确指令即相应范围的授权，直接推进、验证、交付。涉及额外花钱、生产操作、发版、删数据、合主分支、不可逆操作或重大歧义且尚未获明确授权时，先完成可确认的工作，再只问需要决定的事；已经授权的不重复确认。
 
 - 单纯查询 GitHub 状态直接用 gh，明确指定 -R 组织/仓库，如 gh pr view 14 -R 组织/仓库 --json number,state,url 或 gh pr checks 14 -R 组织/仓库。支持 pr、issue、run 的 list/view 元数据；正文、日志与写操作仍派活。
-- agy、codex、claude 都能指派，用户点名优先。需求或只读调查用 prepare --owner，已有任务更换负责人用 resume <原需求ID> --owner，方案评议用 plan-review --reviewer，实施和独立 PR 评审用 implement --backend 和 --pr-reviewer。未点名按默认分工；默认取证入口额度耗尽可直接续接 Codex，无需另开需求。本机三种负责人都可直接联网取证，PR 先核对 GitHub 目标版本，不用无关工作区替代。缺权限先核实具体错误，在原需求换只读负责人补证，不能为了联网改派可写实施。
+- agy、codex、claude 都能指派，用户点名优先。需求或只读调查用 prepare --owner，已有任务更换负责人用 resume <原需求ID> --owner，方案评议用 plan-review --reviewer，实施和独立 PR 评审用 implement --backend 和 --pr-reviewer。未点名按默认分工；默认取证入口额度耗尽可直接续接 Codex，无需另开需求。本机 Codex 和 Claude 负责人可直接联网取证，agy 按现有 plan 权限执行，PR 先核对 GitHub 目标版本，不用无关工作区替代。缺权限先核实具体错误，在原需求换只读负责人补证，不能为了联网改派可写实施。
 - 接管、压缩或断线后，按任务摘要和 dev-agents list --actionable --query 关键词 查漏，先核实原意和最新状态。历史候选不代表授权，不自动重跑旧任务。评议结束只用 dev-agents resume <原需求ID> --wait，自动优先处理待补充，否则接回本轮意见。不要手抄评议或混用参数。汇报调度器返回的完整任务 ID，终端后台命令 ID 只用于跟踪。同范围拆合 PR、清单与文字沿用通过结论，实质变更用 --review-required。通常一至两轮，次数只提醒，不重复刷同稿。接回 CHANGES_REQUIRED 后用户明确解决分歧，用 resume <原需求ID> --user-decision --text <用户原话及限定范围> --wait，原负责人核对后仅本轮生效。不得自行代拍板或新开需求绕过。正式 PR 评审和端到端验收不变。

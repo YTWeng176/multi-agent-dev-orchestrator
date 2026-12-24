@@ -971,7 +971,7 @@ class DevAgentsTest(unittest.TestCase):
         """)
         self.fake("agy", """
             import json, pathlib, sys
-            assert sys.argv[sys.argv.index("--mode") + 1] == "auto"
+            assert sys.argv[sys.argv.index("--mode") + 1] == "accept-edits"
             input_text = json.load(sys.stdin)["message"]["content"][0]["text"]
             assert "端到端验收" in input_text
             path = pathlib.Path("worker.txt")
