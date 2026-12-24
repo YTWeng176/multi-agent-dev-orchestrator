@@ -712,6 +712,133 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(final["exit_code"], 7)
         self.assertTrue(pathlib.Path(final["log"]).exists())
 
+    def test_timeout_checkpoints_and_historical_resume(self):
+        plan = self.prepare("READY\n实施")
+        self.fake("claude", """
+            import sys, time
+            print('{"type":"system","subtype":"init","session_id":"saved"}', flush=True)
+            if "--resume" not in sys.argv:
+                print('{"type":"result","session_id":"saved","result":"阶段进展"}', flush=True)
+                print('{"type":"system","subtype":"background_tasks_changed","tasks":[{}]}', flush=True)
+                time.sleep(60)
+            assert sys.argv[sys.argv.index("--resume")+1] == "saved"
+            assert "阶段进展" in sys.stdin.read()
+            print('{"type":"assistant","message":{"content":[{"type":"tool_use"}]}}')
+            print('{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}')
+            print('{"type":"result","session_id":"saved","result":"已完成"}')
+        """)
+        args = ("implement", plan["id"], "--backend", "claude", "--timeout", "2")
+        first = json.loads(self.cli(*args))
+        folder = pathlib.Path(first["run_dir"])
+        for _ in range(40):
+            if (folder / "progress.json").exists() and json.loads((folder / "progress.json").read_text()).get("session_id"):
+                break
+            time.sleep(.05)
+        self.assertEqual(json.loads((folder / "progress.json").read_text())["session_id"], "saved")
+        failed = self.wait_for(first["id"], {"failed"})
+        self.assertEqual(failed["session_id"], "saved")
+        self.assertFalse((folder / "result.md").exists())
+        self.assertEqual(failed["failure_kind"], "timeout")
+        failed.pop("session_id")
+        (folder / "state.json").write_text(json.dumps(failed))
+        (folder / "progress.json").unlink()
+        with (folder / "events.log").open("a") as out:
+            out.write('{"type":')
+        resumed = json.loads(self.cli(*args, "--continue-delivery", "--wait"))
+        self.assertEqual((resumed["round"], resumed["session_id"]), (2, "saved"))
+
+    def test_timeout_streams(self):
+        from agent_progress import Progress, deadline
+        self.assertEqual(deadline(3600, True, 3550, False), 4150)
+        self.assertEqual(deadline(3600, True, 3550, True), 4750)
+        self.assertEqual(deadline(3600, True, 7100, True), 7200)
+        self.assertEqual(deadline(3600, True, 120, False), 3600)
+        self.assertEqual(deadline(3600, False, 3550, True), 3600)
+        p = Progress("claude")
+        p.feed({"type":"system","subtype":"init","session_id":"a"}, 10)
+        p.feed({"type":"system","subtype":"thinking_tokens"}, 3650)
+        self.assertEqual(p.last, 0)
+        p.feed({"type":"result","session_id":"b","result":"wrong"}, 3660)
+        self.assertTrue(p.conflict)
+        self.assertIsNone(p.session)
+        for backend, command, events in [
+            ("agy", "ask-agy", [{"event":"init","conversation_id":"early"},
+                                {"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"进展"}}]),
+            ("codex", "start", [{"type":"thread.started","thread_id":"early"},
+                                {"type":"item.completed","item":{"type":"agent_message","text":"进展"}}]),
+        ]:
+            self.fake(backend, f"import time\nprint({chr(10).join(map(json.dumps,events))!r}, flush=True)\ntime.sleep(60)")
+            run = self.invoke(command, "检查", "--text", "任务", "--timeout", "1", "--wait")
+            state = json.loads(run.stdout)
+            self.assertEqual((state["status"], state["session_id"]), ("failed", "early"))
+            self.assertEqual(json.loads(pathlib.Path(state["progress"]).read_text())["text"], "进展")
+
+    def test_adaptive_worker_and_interrupt_flush(self):
+        import runpy
+        monitor = runpy.run_path(str(SCRIPT))["monitor_child"]
+        for adaptive in (True, False):
+            folder = self.root / str(adaptive)
+            folder.mkdir()
+            log = folder / "events.log"
+            script = """
+import json, signal, time, sys
+def report(text):
+    print(json.dumps(dict(type='item.completed',item=dict(type='agent_message',text=text))),flush=True)
+def flush(sig, frame):
+    report('收尾')
+    sys.exit(0)
+signal.signal(signal.SIGINT, flush)
+time.sleep(0.6)
+report('进行中')
+time.sleep(0.7)
+"""
+            with log.open("wb") as writer, log.open("rb") as reader, subprocess.Popen(
+                [sys.executable, "-c", script], stdout=writer, start_new_session=True
+            ) as proc:
+                outcome = monitor(proc, reader, folder, dict(backend="codex", timeout=1,
+                                  adaptive_timeout=adaptive), time.monotonic())
+            self.assertEqual(outcome["status"], "done" if adaptive else "failed")
+            self.assertEqual(json.loads((folder / "progress.json").read_text())["text"],
+                             "进行中" if adaptive else "收尾")
+
+    def test_agy_cancel_keeps_session_and_never_retries(self):
+        self.fake("agy", """
+            import time, sys
+            print('{"event":"init","conversation_id":"old"}', flush=True)
+            if "--conversation" not in sys.argv:
+                time.sleep(60)
+            assert sys.argv[sys.argv.index("--conversation")+1] == "old"
+            print('{"event":"result","result":{"status":"SUCCESS","response":"续接成功"}}')
+        """)
+        job = json.loads(self.cli("ask-agy", "取消测试", "--text", "查询"))
+        for _ in range(50):
+            if json.loads(self.cli("status", job["id"])).get("session_id") == "old":
+                break
+            time.sleep(.05)
+        else:
+            self.fail("运行时缺少会话")
+        self.cli("cancel", job["id"])
+        state = self.wait_for(job["id"], {"cancelled"})
+        self.assertEqual((state["round"], state["session_id"]), (1, "old"))
+        self.assertEqual(self.resume(job["id"], "继续", "--wait")["status"], "done")
+
+    def test_interrupted_claude_consult_resumes_on_original_host(self):
+        for host, binary in [("local", "claude"), ("review-node", "ssh")]:
+            self.fake(binary, """
+                import sys
+                args = " ".join(sys.argv)
+                assert "stream-json" in args
+                print('{"type":"system","subtype":"init","session_id":"consult-id"}')
+                if "--resume consult-id" not in args:
+                    sys.exit(7)
+                print('{"type":"result","result":"已恢复","session_id":"consult-id"}')
+            """)
+            run = self.invoke("ask-claude", "咨询", "--host", host, "--text", "查询", "--wait")
+            first = json.loads(run.stdout)
+            self.assertEqual(first["status"], "failed")
+            done = self.resume(first["id"], "继续", "--wait")
+            self.assertEqual((done["status"], done["host"], done["session_id"]), ("done", host, "consult-id"))
+
     def test_start_wait_reports_worker_timeout(self):
         self.task.write_text("等待", encoding="utf-8")
         run = self.invoke("start", "超时任务", "-f", str(self.task), "--wait", "--timeout", "1")
@@ -899,7 +1026,8 @@ class DevAgentsTest(unittest.TestCase):
         self.fake("claude", f"""
             import json, sys
             tools = sys.argv[sys.argv.index("--tools") + 1]
-            if "--verbose" in sys.argv:
+            assert "--verbose" in sys.argv and "stream-json" in sys.argv
+            if tools != "WebFetch,WebSearch":
                 assert "Bash" in tools
                 assert json.loads(sys.argv[sys.argv.index("--settings")+1])["sandbox"]["failIfUnavailable"]
             else:
