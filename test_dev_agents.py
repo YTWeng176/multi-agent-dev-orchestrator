@@ -1503,6 +1503,66 @@ class DevAgentsTest(unittest.TestCase):
         fixed = self.resume(plan["id"], "补充要求：已修订权限边界", "--consultation", third["id"], "--wait")
         self.assertEqual((fixed["review_count"], fixed["handoff_status"]), (3, "READY"))
 
+    def test_assign_codex_owner_switch_and_restore(self):
+        self.env.update(DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude")
+        self.fake("codex", """
+            import json, pathlib, sys
+            prompt = sys.stdin.read()
+            assert "只读模式" in prompt and "调查标题" in prompt
+            if "resume" in sys.argv:
+                assert 'sandbox_mode="read-only"' in sys.argv and "thread-owner" in sys.argv
+                assert "Claude 交接" in prompt
+            else:
+                assert sys.argv[sys.argv.index("-s")+1] == "read-only"
+            pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("ANALYSIS\\n核对完成")
+            print(json.dumps({"type":"thread.started","thread_id":"thread-owner"}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        self.fake("claude", """
+            import json, sys
+            assert "核对完成" in sys.stdin.read() and "--resume" not in sys.argv
+            print(json.dumps([{"type":"result","result":"ANALYSIS\\nClaude 交接","session_id":"second"}]))
+        """)
+        plan = json.loads(self.cli("prepare", "只读", "--text", "调查标题", "--owner", "codex", "--analysis-only", "--wait"))
+        self.assertTrue(plan["read_only"] and plan["owner_pinned"])
+        self.assertEqual(plan["purpose"], "requirement")
+        self.assertNotIn("branch", plan)
+        self.assertNotEqual(self.invoke("resume", plan["id"], "--owner", "claude", "--intent", "implementation").returncode, 0)
+        for owner in ("claude", "codex"):
+            current = json.loads(self.cli("resume", plan["id"], "--owner", owner, "--wait"))
+            self.assertEqual(current["worktree"], plan["worktree"])
+            self.assertEqual(current["backend"], owner)
+        self.assertEqual(current["session_id"], plan["session_id"])
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+
+    def test_failed_pinned_owner_can_transfer_without_session(self):
+        self.fake("agy", """
+            import sys
+            print("Individual quota reached", file=sys.stderr)
+            sys.exit(1)
+        """)
+        failed = self.invoke("prepare", "额度", "--owner", "agy", "--text", "首轮目标", "--wait")
+        self.assertNotEqual(failed.returncode, 0)
+        plan = json.loads(failed.stdout)
+        self.fake("codex", """
+            import json, pathlib, sys
+            assert "首轮目标" in sys.stdin.read() and "resume" not in sys.argv
+            assert sys.argv[sys.argv.index("-s")+1] == "read-only"
+            pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("READY\\n接手成功")
+            print(json.dumps({"type":"thread.started","thread_id":"new-owner"}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        current = json.loads(self.cli("resume", plan["id"], "--owner", "codex", "--wait"))
+        self.assertEqual(current["worktree"], plan["worktree"])
+        self.assertEqual(current["handoff_status"], "READY")
+
+    def test_select_independent_pr_reviewer(self):
+        plan = self.prepare("READY\n已有任务书")
+        for reviewer in ("codex", "agy", "claude"):
+            impl = json.loads(self.cli("implement", plan["id"], "--pr-reviewer", reviewer, "--wait"))
+            self.assertEqual(impl["pr_reviewer"], reviewer)
+            self.assertIn("--reviewer " + reviewer, pathlib.Path(impl["result"]).with_name("request.md").read_text())
+
     def test_user_decision_resumes_reviewed_scope_only(self):
         plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
         cmd = ("resume", plan["id"], "--user-decision", "--text", "补充要求：仅授权阶段一", "--wait")

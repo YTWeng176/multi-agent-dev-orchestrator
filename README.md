@@ -55,8 +55,11 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 
 | 命令 | 用途 |
 | --- | --- |
+| `dev-agents prepare "调查" --owner codex --analysis-only --text "查明原因" --wait` | 负责人可选 agy、codex、claude，未指定时按总管默认分工。只读环境不保证网络可用。 |
+| `dev-agents resume <需求ID> --owner codex --wait` | 原负责人额度不足等情况可原地换人，交接目标、历史回执和补充。保留各自会话及同一工作区。 |
+| `dev-agents implement <需求ID> --backend codex --pr-reviewer claude --wait` | 实施与独立 PR 评审首选均可指定三者之一，受项目规则约束。更换评审首选时续接原交付。 |
 | `dev-agents prepare "需求名" --text "用户原话" --repo /path/to/repo --base origin/main --wait` | 独立需求负责人承接需求。只读分析加 `--analysis-only`，复杂方案加 `--review-required`。 |
-| `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy → Claude，Claude → agy）；可指定 `--reviewer codex`。 |
+| `dev-agents plan-review <需求ID> -f plan.md --wait` | 按原负责人选择独立评议（agy 或 Codex → Claude，Claude → agy）；可指定 `--reviewer agy|codex|claude`。 |
 | `dev-agents resume <原需求ID> --wait` | 优先续接排队补充，否则接回当前草案唯一有效评议。多份意见用 `--consultation <评议ID>` 指定；显式接回时重复标记不重置计数。 |
 | `dev-agents resume <ID> --text "追加需求" --wait` | 续接原会话。实质变化加 `--review-required`，不要附上旧评议。 |
 | `dev-agents defer <ID> --text "补充"` | 需求运行期间持久化登记补充。 |

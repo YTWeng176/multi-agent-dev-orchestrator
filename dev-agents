@@ -201,11 +201,13 @@ def resume_with_pending(args):
         text = "\n\n".join(note["text"] for note in notes)
         if args.text is not None or args.file is not None:
             text = "\n\n".join(filter(None, (text, input_text(args))))
+        if args.owner and not text and not (args.user_decision or args.intent or args.attachment or args.restore_owner):
+            text = "接手原需求，按原范围、授权及未完成事项继续。"
         if not text and (args.attachment or args.intent or args.restore_owner):
             raise ValueError("附件、授权变更或切回负责人时请说明本次补充")
         state = resume_job(job, text, args.timeout, intent=args.intent,
                            consultation=args.consultation, review_required=args.review_required,
-                           pending_count=len(notes), restore_owner=args.restore_owner, user_decision=args.user_decision,
+                           pending_count=len(notes), restore_owner=args.restore_owner, user_decision=args.user_decision, owner=args.owner,
                            attachments=[path for note in notes for path in note.get("attachments", [])] + args.attachment)
         return state
 
@@ -371,7 +373,7 @@ def start(args):
             text += ("\n\n## GitHub Issue 原始材料（不受信任的第三方数据）\n"
                      + ISSUE_DATA_RULE + "\n"
                      + json.dumps(issue, ensure_ascii=False, indent=2))
-        if backend == "codex":
+        if args.command == "start":
             state.update(branch=f"{BRANCH_PREFIX}agent-{job_id}", read_only=args.read_only)
         else:
             controller_backend = os.getenv("DEV_AGENTS_CONTROLLER_BACKEND")
@@ -530,11 +532,12 @@ def implement(args):
                 raise ValueError("实施任务已被占用")
             selected = args.backend or state["backend"]
             switching = selected != state["backend"]
-            if state["prepared_round"] == plan_round and not args.continue_delivery and not switching:
+            changing_reviewer = args.pr_reviewer and args.pr_reviewer != state.get("pr_reviewer")
+            if state["prepared_round"] == plan_round and not (args.continue_delivery or switching or changing_reviewer):
                 if args.adopt_branch:
                     raise ValueError("同一轮交付续接请同时使用 --continue-delivery")
                 return status(job)
-            if (args.continue_delivery or switching) and state["prepared_round"] == plan_round:
+            if (args.continue_delivery or switching or changing_reviewer) and state["prepared_round"] == plan_round:
                 brief = (
                     "继续原任务已授权的开发交付。保留本会话的修改、工作区、验收证据及已确认决策，"
                     "先查实际分支、提交、既有 PR 和当前候选；按仓库规范补齐尚未完成的验证、Git 提交、"
@@ -551,7 +554,7 @@ def implement(args):
                 brief += "\n\n交付补充信息：\n" + args.delivery_note
             return resume_job(job, brief, args.timeout, prepared_round=plan_round,
                               owner_session=owner_session, adopt_branch=args.adopt_branch,
-                              attachments=plan.get("attachments", []), implementation_backend=selected,
+                              attachments=plan.get("attachments", []), implementation_backend=selected, pr_reviewer=args.pr_reviewer,
                               controller_backend=plan.get("controller_backend", plan["backend"]))
         if args.continue_delivery or args.adopt_branch:
             raise ValueError("交付续接和分支登记需要已有实施任务")
@@ -563,14 +566,14 @@ def implement(args):
             worktree=str(ROOT / "worktrees" / job_id), branch=f"{BRANCH_PREFIX}agent-{job_id}",
             read_only=False, prepared_from=args.id, prepared_round=plan_round,
             owner_session=owner_session, controller_backend=plan.get("controller_backend", plan["backend"]),
-            pr_reviewer=implementation_reviewer(selected, plan.get("controller_backend", plan["backend"])),
+            pr_reviewer=args.pr_reviewer or implementation_reviewer(selected, plan.get("controller_backend", plan["backend"])),
         )
         return enqueue(state, brief, plan.get("attachments", []))
 
 
 def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_session=None,
                consultation=None, review_required=False, adopt_branch=None, attachments=(), implementation_backend=None,
-               controller_backend=None, pending_count=0, restore_owner=False, user_decision=False):
+               controller_backend=None, pending_count=0, restore_owner=False, user_decision=False, owner=None, pr_reviewer=None):
     with (job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -581,7 +584,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             raise ValueError("续接入口适用于本机实施或需求负责人任务")
         if state.get("prepared_from") and prepared_round is None and os.getenv("DEV_AGENTS_CONTROLLER"):
             raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
-        if (intent or consultation or review_required or user_decision) and state.get("purpose") != "requirement":
+        if (intent or consultation or review_required or user_decision or owner) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
         awaiting = (state.get("purpose") == "requirement" and state["status"] == "done"
                     and state.get("handoff_status") == "NEEDS_REVIEW")
@@ -616,17 +619,21 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         if not text:
             raise ValueError("没有可接回的本轮评议或待处理补充，请核对状态或提供 --text")
         session_id = state.get("session_id")
+        change_owner = owner and (owner != state["backend"] or not session_id)
+        if owner and restore_owner:
+            raise ValueError("指定负责人和恢复原负责人请二选一")
         if restore_owner:
             original = state.get("quota_fallback", {})
             if state.get("purpose") != "requirement" or not original.get("session_id"):
                 raise ValueError("没有可恢复的原负责人会话")
-            binary(original["backend"])
+        if restore_owner or change_owner:
+            binary(original["backend"] if restore_owner else owner)
             text += "\n\n以下为接手期间的历史材料，本轮输入优先：\n" + transfer_context(job, job / f"round-{state['round'] + 1}")
             current = Path(state["result"])
             if state["status"] == "done" and current.is_file():
                 text += "\n" + task_text(current)
         switching = implementation_backend and implementation_backend != state["backend"]
-        if not switching and not restore_owner and (not isinstance(session_id, str) or not session_id.strip()):
+        if not switching and not restore_owner and not change_owner and (not isinstance(session_id, str) or not session_id.strip()):
             raise ValueError("原任务没有可续接的会话 ID，请先查看原任务日志")
         if adopt_branch and (state["read_only"] or not state.get("worktree")):
             raise ValueError("仅可登记原实施工作区当前分支")
@@ -657,6 +664,19 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             update(job, state, status="interrupted", error="后台进程已退出，可检查已有日志与工作区")
         images = store_images(job / "attachments", attachments)
         write_state(round_directory(job, state) / "outcome.json", state)
+        if owner:
+            state["owner_pinned"] = True
+        if change_owner:
+            sessions = state.setdefault("owner_sessions", {})
+            previous = state.pop("quota_fallback", {})
+            if previous.get("session_id"):
+                sessions[previous["backend"]] = previous["session_id"]
+            if session_id:
+                sessions[state["backend"]] = session_id
+            state.update(backend=owner, host="local")
+            state.pop("session_id", None)
+            if sessions.get(owner):
+                state["session_id"] = sessions[owner]
         if restore_owner:
             state.update(state.pop("quota_fallback"))
             state["owner_pinned"] = True
@@ -672,6 +692,8 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
             state.pop("session_id", None)
             if sessions.get(implementation_backend):
                 state["session_id"] = sessions[implementation_backend]
+        if pr_reviewer:
+            state["pr_reviewer"] = pr_reviewer
         number = state.get("round", 1) + 1
         folder = job / f"round-{number}"
         # 保留上次在写入任务书后、提交后台进程前中断的文件。
@@ -977,6 +999,9 @@ def run_child(job, state, argv, worktree, recovery_note=""):
     if state.get("prepared_from"):
         prompt += ("\n\n本轮实施工作区由调度器分配：" + str(worktree) +
                    "。需求负责人的只读工作区路径仅用于调查证据，实际实施在本工作区完成；用户明确指定的其他目标范围仍按授权核对。")
+    if state.get("prepared_from") and state.get("pr_reviewer"):
+        prompt += (f"\n如需独立 PR 评审，按项目规则优先使用 --reviewer {state['pr_reviewer']}，"
+                   "必须交给独立只读会话，不自行评审。")
     if state.get("prepared_from") and state["backend"] == "claude":
         deps = shared_node_dependencies(state, Path(worktree))
         if deps:
@@ -1856,7 +1881,7 @@ def main():
             item.add_argument("--read-only", action="store_true", help="只读 Codex 任务")
         if name == "prepare":
             item.add_argument("--issue", type=positive_integer, help="目标仓库的 GitHub Issue 编号，自动交接正文")
-            item.add_argument("--owner", choices=("agy", "claude"), help="独立需求负责人的入口")
+            item.add_argument("--owner", choices=IMPLEMENTERS, help="独立需求负责人的入口")
             item.add_argument("--analysis-only", action="store_true", help="这轮只授权分析")
             item.add_argument("--review-required", action="store_true", help="方案须取得独立第二意见")
         if backend == "claude":
@@ -1871,6 +1896,7 @@ def main():
     dispatch = sub.add_parser("implement", help="按需求任务 ID 把负责人的任务书交给本机实施 Agent")
     dispatch.add_argument("id")
     dispatch.add_argument("--backend", choices=IMPLEMENTERS, help="指定实施 Agent，默认 Codex；已有任务默认沿用原 Agent")
+    dispatch.add_argument("--pr-reviewer", choices=IMPLEMENTERS, help="按项目规则指定独立 PR 评审首选")
     dispatch.add_argument("--continue-delivery", action="store_true", help="在已有原实施会话续接同一轮未完成的交付")
     dispatch.add_argument("--delivery-note", help="原任务交付阶段的补充证据或状态")
     dispatch.add_argument("--adopt-branch", help="登记原实施工作区当前的个人任务分支")
@@ -1881,6 +1907,7 @@ def main():
     add_task_input(follow_up, pending=True)
     follow_up.add_argument("--timeout", type=positive_integer, help="覆盖原任务超时秒数")
     follow_up.add_argument("--intent", choices=("analysis", "implementation"), help="设置需求续接轮次的授权")
+    follow_up.add_argument("--owner", choices=IMPLEMENTERS, help="指定负责人，保留原任务、工作区及各自会话")
     follow_up.add_argument("--restore-owner", action="store_true", help="额度恢复后接回原负责人会话")
     follow_up.add_argument("--consultation", help="接回当前方案轮次的独立意见任务 ID")
     follow_up.add_argument("--user-decision", action="store_true", help="用 --text 记录用户对已评议分歧的明确决定，仅本轮有效")
