@@ -128,7 +128,7 @@ class DevAgentsTest(unittest.TestCase):
                 assert "fixture-thread" in sys.argv
                 assert worker.is_file()
                 if "只读续接" in message:
-                    assert 'default_permissions="dev_agents_evidence"' in sys.argv
+                    assert any(arg.startswith('default_permissions="dev_agents_evidence_') for arg in sys.argv)
                 message = worker.read_text() + " → " + message
             worker.write_text(message)
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("实现结果：" + message)
@@ -240,10 +240,12 @@ class DevAgentsTest(unittest.TestCase):
         self.assertTrue(pathlib.Path(first["log"]).is_file())
 
     def assert_codex_evidence(self, argv):
-        self.assertIn('--ignore-user-config', argv)
-        self.assertIn('default_permissions="dev_agents_evidence"', argv)
-        self.assertIn('permissions.dev_agents_evidence.filesystem={":root"="read"}', argv)
-        self.assertIn('permissions.dev_agents_evidence.network.enabled=true', argv)
+        self.assertNotIn('--ignore-user-config', argv)
+        selected = next(arg for arg in argv if arg.startswith("default_permissions="))
+        profile = json.loads(selected.split("=", 1)[1])
+        self.assertRegex(profile, r"^dev_agents_evidence_[0-9a-f]{32}$")
+        self.assertIn(f'permissions.{profile}.filesystem={{":root"="read"}}', argv)
+        self.assertIn(f'permissions.{profile}.network.enabled=true', argv)
         self.assertNotIn("-s", argv)
         self.assertFalse(any(value.startswith("sandbox_mode=") for value in argv))
 
@@ -256,6 +258,7 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertIn('approval_policy="never"', argv[argv.index("exec") + 1:])
                 if options:
                     self.assert_codex_evidence(argv)
+                    initial = next(arg for arg in argv if arg.startswith("default_permissions="))
                 else:
                     self.assertEqual(argv[argv.index("-s") + 1], sandbox)
                 second = self.resume(first["id"], "第二轮", "--wait")
@@ -263,6 +266,7 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertIn('approval_policy="never"', argv[argv.index("resume") + 1:])
                 if options:
                     self.assert_codex_evidence(argv)
+                    self.assertNotIn(initial, argv)
                 else:
                     self.assertIn(f'sandbox_mode="{sandbox}"', argv[argv.index("resume") + 1:])
                 self.assertEqual(second["session_id"], first["session_id"])
@@ -1560,10 +1564,10 @@ class DevAgentsTest(unittest.TestCase):
             prompt = sys.stdin.read()
             assert "只读模式" in prompt and "调查标题" in prompt
             if "resume" in sys.argv:
-                assert 'default_permissions="dev_agents_evidence"' in sys.argv and "thread-owner" in sys.argv
+                assert any(arg.startswith('default_permissions="dev_agents_evidence_') for arg in sys.argv) and "thread-owner" in sys.argv
                 assert "Claude 交接" in prompt
             else:
-                assert "permissions.dev_agents_evidence.network.enabled=true" in sys.argv
+                assert any(arg.endswith(".network.enabled=true") for arg in sys.argv)
             pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("ANALYSIS\\n核对完成")
             print(json.dumps({"type":"thread.started","thread_id":"thread-owner"}))
             print(json.dumps({"type":"turn.completed"}))
@@ -1597,7 +1601,7 @@ class DevAgentsTest(unittest.TestCase):
         self.fake("codex", """
             import json, pathlib, sys
             assert "首轮目标" in sys.stdin.read() and "resume" not in sys.argv
-            assert "permissions.dev_agents_evidence.network.enabled=true" in sys.argv
+            assert any(arg.endswith(".network.enabled=true") for arg in sys.argv)
             pathlib.Path(sys.argv[sys.argv.index("-o")+1]).write_text("READY\\n接手成功")
             print(json.dumps({"type":"thread.started","thread_id":"new-owner"}))
             print(json.dumps({"type":"turn.completed"}))
@@ -1744,7 +1748,7 @@ class DevAgentsTest(unittest.TestCase):
         """)
         self.fake("codex", """
             import json, pathlib, sys
-            assert "permissions.dev_agents_evidence.network.enabled=true" in sys.argv
+            assert any(arg.endswith(".network.enabled=true") for arg in sys.argv)
             assert "跨仓草案" in sys.stdin.read()
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("APPROVED\\n依据已核对")
             print(json.dumps({"type":"thread.started","thread_id":"fixture-review"}))
@@ -1765,7 +1769,7 @@ class DevAgentsTest(unittest.TestCase):
         self.fake_plan_reviewer('<invoke name="Read">\n</invoke>')
         self.fake("codex", """
             import json, pathlib, sys
-            assert "permissions.dev_agents_evidence.network.enabled=true" in sys.argv
+            assert any(arg.endswith(".network.enabled=true") for arg in sys.argv)
             assert "真实草案正文" in sys.stdin.read()
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("CHANGES_REQUIRED\\n需补证据")
             print(json.dumps({"type":"thread.started","thread_id":"fixture-review"}))
@@ -1795,7 +1799,7 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(expanded["handoff_status"], "NEEDS_REVIEW")
         self.fake("codex", """
             import json, pathlib, sys
-            assert "permissions.dev_agents_evidence.network.enabled=true" in sys.argv
+            assert any(arg.endswith(".network.enabled=true") for arg in sys.argv)
             assert "独立方案评议人" in sys.stdin.read()
             pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text("AGREE\\n备选审查意见")
             print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
