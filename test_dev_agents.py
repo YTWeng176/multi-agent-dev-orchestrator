@@ -2079,6 +2079,45 @@ time.sleep(0.7)
         self.assertEqual(final["prepared_round"], 2)
         self.assertIn("补充后的任务书", pathlib.Path(final["result"]).read_text())
 
+    def test_controller_resume_checks_original_plan(self):
+        plan = self.prepare("READY\n首轮任务书")
+        first = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        path = pathlib.Path(plan["run_dir"]) / "state.json"
+        original = json.loads(path.read_text())
+        args = ("resume", first["id"], "--text", "继续", "--wait")
+        for changes, reason in [({"analysis_only": True}, "只授权分析"),
+                                ({"handoff_status": "NEEDS_INPUT"}, "NEEDS_INPUT"),
+                                ({"review_required": True}, "NEEDS_REVIEW")]:
+            path.write_text(json.dumps(dict(original, **changes)))
+            self.assertIn(reason, self.invoke(*args).stderr)
+        path.write_text(json.dumps(original))
+        self.assertEqual(json.loads(self.cli(*args))["status"], "done")
+        self.cli("defer", plan["id"], "--text", "补充要求：更新要求")
+        self.assertIn("--pending", self.invoke(*args).stderr)
+        self.cli("resume", plan["id"], "--pending", "--wait")
+        self.assertIn("implement", self.invoke(*args).stderr)
+
+    def test_controller_attachment_after_shell_expansion(self):
+        import hashlib
+        from attachments import check_staged_image
+        image = self.repo / "raw.png"
+        image.write_bytes(b"data")
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        for backend in ("claude", "agy"):
+            self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = backend
+            result = self.invoke("prepare", "任务", "-f", str(self.task), "--repo", str(self.repo),
+                                 "--attachment=" + str(image))
+            self.assertIn("核验用户图片", result.stderr)
+        bucket = self.repo / ".dev-agents-attachments" / "session" / ("a" * 64)
+        bucket.mkdir(parents=True)
+        staged = bucket / (hashlib.sha256(b"data").hexdigest() + ".png")
+        staged.write_bytes(b"data")
+        check_staged_image(str(staged), self.repo)
+        staged.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check_staged_image(str(staged), self.repo)
+
     def test_controller_can_start_direct_tasks(self):
         self.env["DEV_AGENTS_CONTROLLER"] = "1"
         for flags in ((), ("--read-only",)):
