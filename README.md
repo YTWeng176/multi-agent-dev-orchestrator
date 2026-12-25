@@ -148,7 +148,7 @@ Codex 实施任务默认使用 `danger-full-access` 和无人值守审批策略�
 ## 开发与测试
 
 ```bash
-python3 -m unittest -q test_dev_agents
+python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回归
 ```
 
 测试使用临时 Git 仓库、独立状态目录以及模拟的 Agent CLI，覆盖 worktree 隔离、后台任务、原会话续接、交叉讨论门禁、待补充队列和 Hook 工具约束。修改 CLI 或 Hook 后请重新运行测试。

@@ -1123,7 +1123,13 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         if state.get("delivery_policy") == 1:
             prompt += "\n\n" + rule_text("delivery-policy.md")
             if state.get("prepared_from"):
-                prompt += "\n实施方负责安排独立评审主会话并收回发布回执。--reviewer 只选择其只读审查者。"
+                prompt += (
+                    "\n正式评审未安排时，实施方通过 dev-agents start 中文评审任务名 --repo 本仓库路径 "
+                    "--base 已核实的PR提交SHA -f 评审简报路径 --wait 建立独立 Codex 评审主会话。"
+                    "简报限定唯一 PR、版本、原始发布授权和本轮一条评论，附验收证据，禁止改代码、推送、合并或再派发布者。"
+                    "按本机 pr-review 执行，remote_claude_review.py 的 --reviewer 只选只读审查者。"
+                    "用 dev-agents result 评审任务ID 取回发布回执。仅草稿、只读或无授权时不得使用该发布路径。"
+                )
     if state.get("prepared_from"):
         prompt += ("\n\n本轮实施工作区由调度器分配：" + str(worktree) +
                    "。需求负责人的只读工作区路径仅用于调查证据，实际实施在本工作区完成；用户明确指定的其他目标范围仍按授权核对。")

@@ -58,6 +58,7 @@ def task_snapshot(actionable=False):
                 state["status"] = "failed"
             records.append({
                 "id": state["id"], "name": str(state["name"])[:140],
+                "delivery_policy": state.get("delivery_policy") or 0,
                 "project": Path(state.get("repo", "")).name,
                 "type": state.get("purpose", state["backend"]),
                 "status": state["status"], "round": state.get("round", 1),
