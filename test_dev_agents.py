@@ -1030,6 +1030,9 @@ time.sleep(0.7)
         argv = json.loads(pathlib.Path(second["log"]).read_text().splitlines()[0])["argv"]
         self.assertIn('sandbox_mode="danger-full-access"', argv)
         self.assertIn("已有 CI 证据", self.cli("result", second["id"]))
+        request = pathlib.Path(second["log"]).with_name("request.md").read_text()
+        self.assertIn("核对上轮处置记录", request)
+        self.assertIn("非阻塞", request)
         self.assertEqual(len(json.loads(self.cli("list"))), 2)
 
     def test_pending_owner_resume_recovers_related_implementation_branch(self):
@@ -1067,6 +1070,9 @@ time.sleep(0.7)
         for prompt in (owner_prompt, executor_prompt):
             self.assertIn("## 端到端验收", prompt)
             self.assertIn("## PR 正文验收", prompt)
+            self.assertIn("逐项处置", prompt)
+            self.assertIn("另行跟进", prompt)
+            self.assertIn("不采纳", prompt)
             self.assertIn("--body-file", prompt)
             self.assertIn("读回", prompt)
             self.assertIn("隔离环境", prompt)
@@ -1176,11 +1182,14 @@ time.sleep(0.7)
         first = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
         self.assertEqual(first["backend"], "claude")
         self.assertEqual(first["pr_reviewer"], "agy")
+        self.assertIn("逐项处置", pathlib.Path(first["run_dir"], "request.md").read_text())
         unchanged = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual(unchanged["session_id"], first["session_id"])
         second = json.loads(self.cli("implement", plan["id"], "--backend", "agy", "--wait"))
         self.assertEqual(second["backend"], "agy")
         self.assertEqual(second["pr_reviewer"], "claude")
+        request = json.loads(pathlib.Path(second["log"]).with_name("request.md").read_text())
+        self.assertIn("逐项处置", request["message"]["content"][0]["text"])
         third = json.loads(self.cli("implement", plan["id"], "--backend", "claude", "--wait"))
         for state in (second, third):
             for key in ("id", "worktree", "branch"):
@@ -2049,6 +2058,8 @@ time.sleep(0.7)
     def test_controller_interaction_rules_reinjected_for_both_backends(self):
         style = (SCRIPT.parent / "controller-interaction.md").read_text().strip()
         self.assertIn("🙋 需要你决定的：无", style)
+        self.assertIn("逐项处置", style)
+        self.assertIn("0 必修", style)
         local_preference = "用户约定：汇报只附必要的验收证据。"
         (self.config / "controller-interaction.local.md").write_text(local_preference)
         style += "\n\n" + local_preference
