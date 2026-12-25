@@ -1832,6 +1832,41 @@ time.sleep(0.7)
             self.assertEqual(impl["pr_reviewer"], reviewer)
             self.assertIn("--reviewer " + reviewer, pathlib.Path(impl["result"]).with_name("request.md").read_text())
 
+    def test_review_for_carries_preference_to_process_and_resume(self):
+        plan = self.prepare("READY\n已有任务书")
+        self.env["DEV_AGENTS_PR_REVIEWER"] = "unexpected"
+        self.fake("codex", """
+            import json, os, pathlib, sys
+            prompt = sys.stdin.read()
+            reviewer = os.environ.get("DEV_AGENTS_PR_REVIEWER", "unset")
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(reviewer)
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"command_execution"}}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        base = self.git("rev-parse", "HEAD")
+        args = ("start", "正式评审", "--base", base, "--text", "核对版本", "--wait")
+        for preference in (None, "codex", "agy", "claude"):
+            flags = ("--pr-reviewer", preference) if preference else ()
+            impl = json.loads(self.cli("implement", plan["id"], *flags, "--wait"))
+            expected = impl["pr_reviewer"]
+            child = json.loads(self.cli(*args, "--review-for", impl["id"]))
+            self.assertEqual(child["pr_reviewer"], expected)
+            self.assertEqual(child["repo"], impl["repo"])
+            self.assertEqual(child["pr_review_for"], impl["id"])
+            self.assertEqual(child["pr_reviewer_pinned"], bool(preference))
+            self.assertEqual(pathlib.Path(child["result"]).read_text(), expected)
+            self.assertIn("--reviewer " + expected, pathlib.Path(child["run_dir"], "request.md").read_text())
+            if preference == "agy":
+                agy_job = child
+        resumed = json.loads(self.cli("resume", agy_job["id"], "--text", "复审", "--wait"))
+        self.assertEqual(pathlib.Path(resumed["result"]).read_text(), "agy")
+        ordinary = json.loads(self.cli(*args))
+        self.assertEqual(pathlib.Path(ordinary["result"]).read_text(), "unset")
+        for invalid in (("--review-for", plan["id"]), ("--review-for", impl["id"], "--read-only"),
+                        ("--review-for", impl["id"], "--repo", str(self.repo))):
+            self.assertNotEqual(self.invoke(*args, *invalid).returncode, 0)
+
     def test_user_decision_resumes_reviewed_scope_only(self):
         plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
         cmd = ("resume", plan["id"], "--user-decision", "--text", "补充要求：仅授权阶段一", "--wait")

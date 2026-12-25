@@ -181,3 +181,5 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 在 Orca-Hub 项目新建会话，或用 `~/.local/bin/orca-hub start claude "需求"` 显式注入总管规则，支持 codex、antigravity。普通首页会话不自动切换。派单格式见 orca-controller.md。每次启动和压缩恢复核对 Run、工作树、实际评论和验收，未核实不重复写入。状态文件由总管按规则记录，模型未加载目录指令时用 start 入口。规则约束模型行为，不替代仓库权限和 CI。
 
 dev-agents 新开发需求以 delivery_policy=1 标识，使用相同的 delivery-policy.md。旧需求继续沿用旧交付流程，勿补发历史评论。只读审查仍只提交草稿，正式评审负责人在已有授权内发布并回读，总管只核对回执。
+
+开发任务需要正式评审时，实施方使用 `dev-agents start 中文评审任务名 --review-for 实施任务ID --base 已核实的PR提交SHA -f 评审简报路径 --wait`。传入 implement 返回的 ID。新会话从实施记录复制原仓库和当前审查器偏好，续接时保留本轮选择。普通 start 不继承，项目专用路由和只读边界仍适用。该参数本身不授予发布权限。
