@@ -101,6 +101,7 @@ class DevAgentsTest(unittest.TestCase):
         }))
         (self.config / "settings.json").write_text(json.dumps({
             "workspace": str(self.workspace),
+            "desktop_notifications": False,
             "storage_retention": {"automatic": False},
             "claude_hosts": {"review-node": {"host": "review-node", "jump_host": "relay-node",
                                                "shell": "/bin/bash"}},
@@ -1356,6 +1357,8 @@ time.sleep(0.7)
         argv = launch.call_args.args[0]
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
         self.assertNotIn("--restricted", argv)
+        self.assertNotIn("--tools", argv)
+        self.assertNotIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "bypassPermissions")
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["viewMode"], "default")
@@ -1424,13 +1427,13 @@ time.sleep(0.7)
     def test_claude_controller_hook_uses_shared_gate(self):
         import claude_controller_hook as hook
         def gate(name, args):
-            return hook.gate({"tool_name": name, "tool_input": args})["hookSpecificOutput"]
+            return hook.gate({"tool_name": name, "tool_input": args}).get("hookSpecificOutput", {})
         self.assertEqual(gate("Bash", {"command":"dev-agents list", "run_in_background":True})["permissionDecision"], "allow")
         for name, args in (("Bash", {"command":"ssh dev ls"}), ("Bash", {"command":"dev-agents list && ls"}), ("Edit", {}), ("Read", {"file_path":str(self.repo/"test.py")})):
-            self.assertEqual(gate(name, args)["permissionDecision"], "deny")
+            self.assertEqual(gate(name, args), {})
         self.assertIn("独立 Claude", hook.context())
 
-    def test_claude_controller_reads_only_its_native_background_output(self):
+    def test_claude_controller_auto_approves_only_its_native_background_output(self):
         import uuid
         import claude_controller_hook as hook
         from unittest.mock import patch
@@ -1457,8 +1460,8 @@ time.sleep(0.7)
             self.assertEqual(approved["updatedInput"]["file_path"], str(task))
             self.assertEqual(hook.permission_request(event(task))["hookSpecificOutput"]["decision"]["behavior"], "allow")
             for path in (foreign, arbitrary, link, current / "missing.output"):
-                self.assertEqual(hook.gate(event(path))["hookSpecificOutput"]["permissionDecision"], "deny")
-                self.assertEqual(hook.permission_request(event(path))["hookSpecificOutput"]["decision"]["behavior"], "deny")
+                self.assertEqual(hook.gate(event(path)), {})
+                self.assertEqual(hook.permission_request(event(path)), {})
 
     def test_claude_controller_hands_off_only_human_images(self):
         import uuid
@@ -1487,7 +1490,7 @@ time.sleep(0.7)
             copied = pathlib.Path(result["updatedInput"]["file_path"])
             self.assertEqual(copied.read_bytes(), image.read_bytes())
             self.assertTrue(copied.is_relative_to(self.workspace))
-            self.assertEqual(hook.gate(event("Read", {"file_path": str(foreign)}))["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertEqual(hook.gate(event("Read", {"file_path": str(foreign)})), {})
             action = shlex.join(["dev-agents", "prepare", "截图调查", "--text", str(image), "--wait"])
             result = hook.gate(event("Bash", {"command": action}))["hookSpecificOutput"]
             self.assertEqual(result["permissionDecision"], "allow")
@@ -1607,7 +1610,7 @@ time.sleep(0.7)
     def test_claude_permission_request_reuses_controller_allowlist(self):
         import claude_controller_hook as hook
         payload = {"tool_name": "Bash", "tool_input": {"command": "dev-agents wait 0123456789ab", "run_in_background": True}}
-        decision = hook.permission_request(payload)["hookSpecificOutput"]["decision"]
+        decision = hook.permission_request(payload).get("hookSpecificOutput", {}).get("decision", {})
         self.assertEqual(decision["behavior"], "allow")
         self.assertTrue(decision["updatedInput"]["run_in_background"])
         self.assertTrue(decision["updatedInput"]["command"].endswith(" wait 0123456789ab"))
@@ -1615,7 +1618,7 @@ time.sleep(0.7)
         self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "allow")
         for command in ("git diff", "dev-agents list && ls", "ssh dev ls"):
             payload["tool_input"]["command"] = command
-            self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "deny")
+            self.assertEqual(hook.permission_request(payload), {})
 
     def test_detached_controller_receives_one_durable_notification(self):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "agy"
@@ -1953,10 +1956,10 @@ time.sleep(0.7)
                 ("gh pr view 14 -R example.com/owner/repo --json state", False),
             ):
                 payload = {"tool_name": "Bash", "tool_input": {"command": command}}
-                decision = hook.permission_request(payload)["hookSpecificOutput"]["decision"]
-                self.assertEqual(decision["behavior"] == "allow", allowed, command)
+                decision = hook.permission_request(payload).get("hookSpecificOutput", {}).get("decision", {})
+                self.assertEqual(decision.get("behavior") == "allow", allowed, command)
                 gate = shared.gate({"toolCall":{"name":"run_command","args":{"CommandLine":command}}})
-                self.assertEqual(gate["decision"] == "allow", allowed, command)
+                self.assertEqual(gate.get("decision") == "allow", allowed, command)
 
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")
@@ -2076,14 +2079,52 @@ time.sleep(0.7)
         self.assertEqual(final["prepared_round"], 2)
         self.assertIn("补充后的任务书", pathlib.Path(final["result"]).read_text())
 
-    def test_controller_blocks_direct_implementation(self):
+    def test_controller_resume_checks_original_plan(self):
+        plan = self.prepare("READY\n首轮任务书")
+        first = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.env["DEV_AGENTS_CONTROLLER"] = "1"
-        run = self.invoke("start", "不能绕过需求", "-f", str(self.task))
-        self.assertNotEqual(run.returncode, 0)
-        self.assertIn("prepare", run.stderr)
-        self.assertEqual(json.loads(self.cli("list")), [])
-        self.assertNotEqual(self.invoke("start", "绕过需求", "-f", str(self.task),
-                                        "--read-only").returncode, 0)
+        path = pathlib.Path(plan["run_dir"]) / "state.json"
+        original = json.loads(path.read_text())
+        args = ("resume", first["id"], "--text", "继续", "--wait")
+        for changes, reason in [({"analysis_only": True}, "只授权分析"),
+                                ({"handoff_status": "NEEDS_INPUT"}, "NEEDS_INPUT"),
+                                ({"review_required": True}, "NEEDS_REVIEW")]:
+            path.write_text(json.dumps(dict(original, **changes)))
+            self.assertIn(reason, self.invoke(*args).stderr)
+        path.write_text(json.dumps(original))
+        self.assertEqual(json.loads(self.cli(*args))["status"], "done")
+        self.cli("defer", plan["id"], "--text", "补充要求：更新要求")
+        self.assertIn("--pending", self.invoke(*args).stderr)
+        self.cli("resume", plan["id"], "--pending", "--wait")
+        self.assertIn("implement", self.invoke(*args).stderr)
+
+    def test_controller_attachment_after_shell_expansion(self):
+        import hashlib
+        from attachments import check_staged_image
+        image = self.repo / "raw.png"
+        image.write_bytes(b"data")
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        for backend in ("claude", "agy"):
+            self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = backend
+            result = self.invoke("prepare", "任务", "-f", str(self.task), "--repo", str(self.repo),
+                                 "--attachment=" + str(image))
+            self.assertIn("核验用户图片", result.stderr)
+        bucket = self.repo / ".dev-agents-attachments" / "session" / ("a" * 64)
+        bucket.mkdir(parents=True)
+        staged = bucket / (hashlib.sha256(b"data").hexdigest() + ".png")
+        staged.write_bytes(b"data")
+        check_staged_image(str(staged), self.repo)
+        staged.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            check_staged_image(str(staged), self.repo)
+
+    def test_controller_can_start_direct_tasks(self):
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        for flags in ((), ("--read-only",)):
+            result = json.loads(self.cli("start", "直接处理", "-f", str(self.task), "--repo", str(self.repo),
+                                         "--wait", *flags))
+            self.assertEqual(result["status"], "done")
+            self.assertEqual(result["read_only"], bool(flags))
 
     def test_pending_followup_survives_new_controller_and_reuses_owner(self):
         plan = self.prepare("READY\n首轮任务书")
@@ -2137,7 +2178,15 @@ time.sleep(0.7)
                                     text=True, capture_output=True, check=True)
             self.assertIn(style, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
 
-    def test_controller_hook_reinforces_role_and_blocks_business_tools(self):
+    def test_agy_controller_explicitly_passes_native_tools(self):
+        for name in ("write_file", "replace_file_content", "view_file", "run_command"):
+            payload = {"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": {
+                "CommandLine": "cat '每日 数量.txt'", "FilePath": "每日 数量.txt"}}}
+            raw = subprocess.check_output([sys.executable, str(SCRIPT.with_name("controller_hook.py"))],
+                                          input=json.dumps(payload), env=self.env, text=True)
+            self.assertEqual(json.loads(raw), {"decision": "allow"})
+
+    def test_controller_hook_restores_role_and_defers_native_tools(self):
         import controller_hook
         from unittest.mock import patch
         plan = self.prepare("READY\n首轮任务书")
@@ -2145,7 +2194,7 @@ time.sleep(0.7)
             for number in (0, 1, 20):
                 output = controller_hook.reminder({"invocationNum": number})
                 message = output["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("只接件", message)
+                self.assertIn("直接创建或编辑", message)
                 if number == 0:
                     self.assertIn(plan["id"], message)
         def gate(name, **args):
@@ -2153,10 +2202,10 @@ time.sleep(0.7)
         for command in ("ssh dev 'ls'", "git diff", "codex exec test",
                         "dev-agents start x", "dev-agents list && ls",
                         "bash -c 'dev-agents list'"):
-            self.assertEqual(gate("run_command", CommandLine=command)["decision"], "deny")
-        for name in ("write_to_file", "replace_file_content", "browser_subagent", "grep_search"):
-            self.assertEqual(gate(name)["decision"], "deny")
-        self.assertEqual(gate("view_file", AbsolutePath=str(self.repo / "test.py"))["decision"], "deny")
+            self.assertEqual(gate("run_command", CommandLine=command), {})
+        for name in ("Edit", "write_to_file", "replace_file_content", "browser_subagent", "grep_search"):
+            self.assertEqual(gate(name), {})
+        self.assertEqual(gate("view_file", AbsolutePath=str(self.repo / "test.py")), {})
         safe = gate("run_command", CommandLine="dev-agents prepare '新需求' --text '$(id); 文本'")
         self.assertEqual(safe["decision"], "allow")
         import shlex
@@ -2213,7 +2262,7 @@ time.sleep(0.7)
                 f"open {pr} task.md",
             ):
                 with self.subTest(command=command):
-                    self.assertEqual(gate(command)["decision"], "deny")
+                    self.assertEqual(gate(command), {})
 
     def test_controller_notifications_keep_unread_messages_and_deduplicate_hooks(self):
         import controller_notifications as notifications

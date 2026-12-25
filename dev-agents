@@ -28,7 +28,7 @@ from resource_gate import (
 )
 import storage_lifecycle as storage
 import ssh_sessions
-from attachments import store_images
+from attachments import check_staged_image, store_images
 
 SCRIPT = Path(__file__).resolve()
 BIN = DISPATCHER
@@ -205,7 +205,14 @@ def append_pending(args):
 
 def resume_with_pending(args):
     job = job_directory(args.id)
-    with pending_lock(job):
+    with ExitStack() as stack:
+        if os.getenv("DEV_AGENTS_CONTROLLER"):
+            state = read_state(job)
+            if state.get("prepared_from"):
+                plan, *_ = stack.enter_context(ready_plan(job_directory(state["prepared_from"])))
+                if state.get("prepared_round") != plan["round"]:
+                    raise ValueError("原需求已更新，请用 implement 交接最新任务书")
+        stack.enter_context(pending_lock(job))
         notes = pending_notes(job)
         if notes and args.consultation:
             raise ValueError("原需求有新补充，请先更新草案，再评议新轮次")
@@ -522,10 +529,8 @@ def implementation_reviewer(backend, controller):
     return "agy" if controller == "claude" else "claude"
 
 
-def implement(args):
-    if args.delivery_note and not args.continue_delivery:
-        raise ValueError("交付备注需要同时使用 --continue-delivery")
-    plan_job = job_directory(args.id)
+@contextmanager
+def ready_plan(plan_job):
     with pending_lock(plan_job), (plan_job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -537,7 +542,7 @@ def implement(args):
         if plan.get("analysis_only"):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
-            raise ValueError(f"原需求有待处理补充，请先执行 resume {args.id} --pending --wait 续接负责人")
+            raise ValueError(f"原需求有待处理补充，请先执行 resume {plan_job.name} --pending --wait 续接负责人")
         if plan.get("handoff_status") == "NEEDS_INPUT":
             raise ValueError("NEEDS_INPUT：尚有待解决的具体阻断，请查看原负责人回执")
         if review_pending(plan):
@@ -549,6 +554,14 @@ def implement(args):
         decision, _, brief = task_text(result_path).partition("\n")
         if decision.strip() != "READY" or not brief.strip():
             raise ValueError(f"需求任务书尚不可实施，状态为 {decision.strip()[:80]!r}，请查看结果")
+        yield plan, owner_session, result_path, brief
+
+
+def implement(args):
+    if args.delivery_note and not args.continue_delivery:
+        raise ValueError("交付备注需要同时使用 --continue-delivery")
+    plan_job = job_directory(args.id)
+    with ready_plan(plan_job) as (plan, owner_session, result_path, brief):
         job_id = implementation_id(args.id)
         job = ROOT / "jobs" / job_id
         plan_round = plan["round"]
@@ -612,8 +625,6 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                 raise ValueError("独立 Claude 咨询仅支持中断后在原主机续接，方案评议请使用 plan-review")
             if attachments or adopt_branch:
                 raise ValueError("Claude 咨询续接不接收附件或分支")
-        if state.get("prepared_from") and prepared_round is None and os.getenv("DEV_AGENTS_CONTROLLER"):
-            raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
         if (intent or consultation or review_required or user_decision or owner) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
         awaiting = (state.get("purpose") == "requirement" and state["status"] == "done"
@@ -1668,8 +1679,7 @@ def launch_claude(resume=None, background=False):
     # Claude 仅从 user 来源读取本人已确认的后台权限声明，不能用内联 settings 代替。
     return subprocess.call([binary("claude"), "--model", CLAUDE_CONTROLLER_MODEL,
                             "--effort", CLAUDE_CONTROLLER_EFFORT, "--permission-mode", "bypassPermissions",
-                            "--tools", "Bash,Read,TaskOutput,TaskStop,AskUserQuestion",
-                            "--strict-mcp-config", "--setting-sources", "user",
+                            "--setting-sources", "user",
                             "--settings", json.dumps({"hooks": hooks, "viewMode": "default", "verbose": False}),
                             "--append-system-prompt", prompt, *options], cwd=WORKSPACE, env=environment)
 
@@ -2130,6 +2140,10 @@ def main():
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
     args = parser.parse_args()
+    # 在参数展开后核验交接副本，覆盖组合命令和变量传参。
+    if os.getenv("DEV_AGENTS_CONTROLLER"):
+        for image in getattr(args, "attachment", None) or []:
+            check_staged_image(image, WORKSPACE)
 
     if args.command == "auth-login":
         return ssh_sessions.terminal_login(SETTINGS, args.alias)
@@ -2146,8 +2160,6 @@ def main():
             return reconnect_claude()
         return launch_claude(args.resume, args.bg)
     if args.command in START_COMMANDS or args.command in {"resume", "implement", "plan-review"}:
-        if args.command in {"start", "ask-agy"} and os.getenv("DEV_AGENTS_CONTROLLER"):
-            raise ValueError("主会话先用 prepare 交给独立负责人，再用 implement 派发")
         if args.command == "resume":
             state = resume_with_pending(args)
         elif args.command == "plan-review":

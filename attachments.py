@@ -139,6 +139,14 @@ def native_image_data(source, images):
     return next((candidate for candidate in candidates if candidate[0] == actual), None)
 
 
+def check_staged_image(value, workspace):
+    path = image_path(value)
+    if (path != Path(value) or path.parents[2:3] != (workspace / '.dev-agents-attachments',)
+            or not re.fullmatch(r"[0-9a-f]{64}", path.parent.name)
+            or hashlib.sha256(path.read_bytes()).hexdigest() != path.stem):
+        raise ValueError("请单独执行带 --attachment 的调度命令，由总管 Hook 核验用户图片并交接副本")
+
+
 def stage_user_image(payload, requested, workspace, sources=None):
     if not isinstance(requested, str):
         return None
