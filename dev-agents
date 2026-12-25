@@ -272,6 +272,7 @@ def new_job(backend, name, timeout, job_id=None, *, default_timeout=3600):
     job = ROOT / "jobs" / job_id
     return {
         "id": job_id,
+        "delivery_policy": 1,
         "name": name,
         "backend": backend,
         "round": 1,
@@ -578,7 +579,7 @@ def implement(args):
         state.update(
             repo=plan["repo"], base=plan["base"], base_commit=plan["base_commit"],
             worktree=str(ROOT / "worktrees" / job_id), branch=f"{BRANCH_PREFIX}agent-{job_id}",
-            read_only=False, prepared_from=args.id, prepared_round=plan_round,
+            read_only=False, delivery_policy=plan.get("delivery_policy"), prepared_from=args.id, prepared_round=plan_round,
             owner_session=owner_session, controller_backend=plan.get("controller_backend", plan["backend"]),
             pr_reviewer_pinned=bool(args.pr_reviewer),
             pr_reviewer=args.pr_reviewer or implementation_reviewer(selected, plan.get("controller_backend", plan["backend"])),
@@ -1119,6 +1120,10 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
     prompt = issue_scope_prompt(state) + (job / "task.md").read_text(encoding="utf-8")
     if state.get("purpose") == "requirement" or not state.get("read_only", True):
         prompt += "\n\n" + acceptance_rules()
+        if state.get("delivery_policy") == 1:
+            prompt += "\n\n" + rule_text("delivery-policy.md")
+            if state.get("prepared_from"):
+                prompt += "\n实施方负责安排独立评审主会话并收回发布回执。--reviewer 只选择其只读审查者。"
     if state.get("prepared_from"):
         prompt += ("\n\n本轮实施工作区由调度器分配：" + str(worktree) +
                    "。需求负责人的只读工作区路径仅用于调查证据，实际实施在本工作区完成；用户明确指定的其他目标范围仍按授权核对。")
@@ -1652,7 +1657,7 @@ def controller_rules(backend=None):
                if backend == "claude" else "当前总管是 agy，新需求交独立 agy High，复杂方案交本机 Claude 评议。")
     prompt = routing + "\n\n" + default_project_hint() + "\n\n" + rule_text("controller.md")
     return (prompt.replace("{{DISPATCHER}}", shlex.quote(str(BIN))) + "\n\n" + acceptance_rules()
-            + "\n\n" + rule_text("controller-interaction.md"))
+            + "\n\n" + rule_text("controller-interaction.md") + "\n\n" + rule_text("delivery-policy.md"))
 
 
 def positive_integer(value):

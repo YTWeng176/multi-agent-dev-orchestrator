@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Install the dedicated workspace, launch its coordinator or dispatch a local Worker."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from dev_agents_config import DEFAULT_PROJECT_NAME, DEFAULT_REPO, SOURCE, rule_text
+
+# GUI shells may omit Homebrew. Respect the Orca-selected binary first.
+ORCA = os.getenv("ORCA_CLI_COMMAND") or shutil.which("orca") or "/opt/homebrew/bin/orca"
+HUB = Path.home() / "Orca-Hub"
+AGENTS = ("claude", "codex", "antigravity")
+ROLES = {
+    "analysis": "只读分析和设计，禁止改动和发布。",
+    "implement": "实施与验收，提交 PR 后回报总管安排独立正式评审，不自审、不发布评审评论。",
+    "verify": "在原授权内验证候选，报告测试、消耗和清理，禁止发布评审评论。",
+    "review": "你是本轮正式 PR 评审主会话，负责按门禁发布和回读。先核对原授权，禁止修改代码、合并或自行扩大权限。",
+    "draft": "仅只读审查，PUBLISH_AUTHORIZED=no，只交付草稿，禁止发布。",
+}
+
+
+def install():
+    HUB.mkdir(mode=0o700, exist_ok=True)
+    if HUB.is_symlink() or (any(HUB.iterdir()) and not (HUB / ".orca-hub-v1").is_file()):
+        raise SystemExit("已有非托管目录，未修改")
+    entries = (HUB / "orca-hub", Path.home() / ".local/bin/orca-hub")
+    for target in entries:
+        if (target.is_symlink() or target.exists()) and target.resolve() != SOURCE / "orca-hub":
+            raise SystemExit(f"入口已存在，未覆盖 {target}")
+    (HUB / ".orca-hub-v1").touch()
+    (HUB / "state").mkdir(mode=0o700, exist_ok=True)
+    projects = HUB / "projects.md"
+    if not projects.exists():
+        projects.write_text(f"默认项目 {DEFAULT_PROJECT_NAME} {DEFAULT_REPO}\n" if DEFAULT_REPO else "按用户指定的项目执行。\n")
+    files = {name: rule_text("orca-controller.md") for name in ("AGENTS.md", "CLAUDE.md", "GEMINI.md")}
+    for name in ("delivery-policy.md", "acceptance.md"):
+        files[name] = rule_text(name)
+    for name, content in files.items():
+        with tempfile.NamedTemporaryFile(mode="w", dir=HUB, delete=False) as f:
+            f.write(content + "\n")
+        os.replace(f.name, HUB / name)
+    for target in entries:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.is_symlink() and target.resolve() == SOURCE / "orca-hub":
+            continue
+        if target.exists() or target.is_symlink():
+            raise SystemExit(f"入口已存在，未覆盖 {target}")
+        target.symlink_to(SOURCE / "orca-hub")
+    print(HUB)
+
+
+def worker(args):
+    if not re.search(r"[一-鿿]", args.title):
+        raise SystemExit("请使用中文任务标题")
+    if args.worktree == "new-top-level":
+        if not (args.repo and args.name and args.base_branch):
+            raise SystemExit("新工作树需要仓库、分支名与基线")
+    elif args.repo or args.name or args.base_branch:
+        raise SystemExit("已有工作树只需传选择器")
+    task = args.brief.read_text().strip()
+    if not task:
+        raise SystemExit("简报为空")
+    sections = ["本次仅作 Worker，禁止递归担任总管。", ROLES[args.role], task,
+                (HUB / "delivery-policy.md").read_text()]
+    if args.role in ("implement", "verify"):
+        sections.append((HUB / "acceptance.md").read_text())
+    command = [ORCA, "orchestration", "worker-start", "--environment", "local",
+               "--keep-open", "--agent", args.agent, "--task-title", args.title,
+               "--worktree", args.worktree, "--spec-file", "-", "--json"]
+    for key in ("repo", "name", "base_branch", "run"):
+        if getattr(args, key):
+            command.extend(["--" + key.replace("_", "-"), getattr(args, key)])
+    return subprocess.run(command, text=True, input="\n\n".join(sections)).returncode
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("install")
+    launch = commands.add_parser("start")
+    launch.add_argument("agent", choices=AGENTS, nargs="?", default="claude")
+    launch.add_argument("task", nargs="?", default="待命，不派发任务。")
+    dispatch = commands.add_parser("worker")
+    dispatch.add_argument("role", choices=ROLES)
+    dispatch.add_argument("agent", choices=AGENTS)
+    dispatch.add_argument("title")
+    dispatch.add_argument("brief", type=Path)
+    dispatch.add_argument("--worktree", required=True)
+    for option in ("--repo", "--name", "--base-branch", "--run"):
+        dispatch.add_argument(option)
+    args = parser.parse_args()
+    if args.action == "install":
+        return install()
+    if args.action == "worker":
+        return worker(args)
+    prompt = (HUB / "AGENTS.md").read_text() + "\n\n本次需求：\n" + args.task
+    return subprocess.call([ORCA, "agent", "launch", "--environment", "local",
+                            "--worktree", "path:" + str(HUB), "--surface", "chat",
+                            "--agent", args.agent, "--prompt", prompt, "--json"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

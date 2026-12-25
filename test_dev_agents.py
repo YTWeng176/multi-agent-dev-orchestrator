@@ -1068,6 +1068,8 @@ time.sleep(0.7)
         self.assertIn(implementation["worktree"], executor_prompt)
         self.assertIn("勿把你的本机工作区路径写作实施目标", owner_prompt)
         for prompt in (owner_prompt, executor_prompt):
+            self.assertIn("自主安排本机及已授权 dev 实测", prompt)
+            self.assertIn("不代发评论", prompt)
             self.assertIn("## 端到端验收", prompt)
             self.assertIn("## PR 正文验收", prompt)
             self.assertIn("逐项处置", prompt)
