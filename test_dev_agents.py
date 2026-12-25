@@ -1059,6 +1059,19 @@ time.sleep(0.7)
         self.assertEqual(second["round"], first["round"] + 1)
         self.assertEqual(len(json.loads(self.cli("list"))), 2)
 
+    def test_legacy_requirement_preserves_policy_on_resume_and_implementation(self):
+        plan = self.prepare("READY\n测试任务")
+        job = pathlib.Path(plan["run_dir"])
+        path = job / "state.json"
+        state = json.loads(path.read_text())
+        del state["delivery_policy"]
+        path.write_text(json.dumps(state))
+        resumed = json.loads(self.cli("resume", plan["id"], "--text", "补充要求", "--wait"))
+        self.assertEqual(resumed["round"], 2)
+        result = json.loads(self.cli("implement", plan["id"], "--wait"))
+        for request in (job / "round-2/request.md", pathlib.Path(result["run_dir"]) / "request.md"):
+            self.assertNotIn("开发交付职责", request.read_text())
+
     def test_end_to_end_rules_reach_requirement_owner_and_codex(self):
         plan = self.prepare("READY\n按真实入口跑主链路")
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
@@ -1068,6 +1081,8 @@ time.sleep(0.7)
         self.assertIn(implementation["worktree"], executor_prompt)
         self.assertIn("勿把你的本机工作区路径写作实施目标", owner_prompt)
         for prompt in (owner_prompt, executor_prompt):
+            self.assertIn("自主安排本机及已授权 dev 实测", prompt)
+            self.assertIn("不代发评论", prompt)
             self.assertIn("## 端到端验收", prompt)
             self.assertIn("## PR 正文验收", prompt)
             self.assertIn("逐项处置", prompt)
@@ -1817,6 +1832,41 @@ time.sleep(0.7)
             self.assertEqual(impl["pr_reviewer"], reviewer)
             self.assertIn("--reviewer " + reviewer, pathlib.Path(impl["result"]).with_name("request.md").read_text())
 
+    def test_review_for_carries_preference_to_process_and_resume(self):
+        plan = self.prepare("READY\n已有任务书")
+        self.env["DEV_AGENTS_PR_REVIEWER"] = "unexpected"
+        self.fake("codex", """
+            import json, os, pathlib, sys
+            prompt = sys.stdin.read()
+            reviewer = os.environ.get("DEV_AGENTS_PR_REVIEWER", "unset")
+            pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_text(reviewer)
+            print(json.dumps({"type":"thread.started","thread_id":"fixture-thread"}))
+            print(json.dumps({"type":"item.completed","item":{"type":"command_execution"}}))
+            print(json.dumps({"type":"turn.completed"}))
+        """)
+        base = self.git("rev-parse", "HEAD")
+        args = ("start", "正式评审", "--base", base, "--text", "核对版本", "--wait")
+        for preference in (None, "codex", "agy", "claude"):
+            flags = ("--pr-reviewer", preference) if preference else ()
+            impl = json.loads(self.cli("implement", plan["id"], *flags, "--wait"))
+            expected = impl["pr_reviewer"]
+            child = json.loads(self.cli(*args, "--review-for", impl["id"]))
+            self.assertEqual(child["pr_reviewer"], expected)
+            self.assertEqual(child["repo"], impl["repo"])
+            self.assertEqual(child["pr_review_for"], impl["id"])
+            self.assertEqual(child["pr_reviewer_pinned"], bool(preference))
+            self.assertEqual(pathlib.Path(child["result"]).read_text(), expected)
+            self.assertIn("--reviewer " + expected, pathlib.Path(child["run_dir"], "request.md").read_text())
+            if preference == "agy":
+                agy_job = child
+        resumed = json.loads(self.cli("resume", agy_job["id"], "--text", "复审", "--wait"))
+        self.assertEqual(pathlib.Path(resumed["result"]).read_text(), "agy")
+        ordinary = json.loads(self.cli(*args))
+        self.assertEqual(pathlib.Path(ordinary["result"]).read_text(), "unset")
+        for invalid in (("--review-for", plan["id"]), ("--review-for", impl["id"], "--read-only"),
+                        ("--review-for", impl["id"], "--repo", str(self.repo))):
+            self.assertNotEqual(self.invoke(*args, *invalid).returncode, 0)
+
     def test_user_decision_resumes_reviewed_scope_only(self):
         plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
         cmd = ("resume", plan["id"], "--user-decision", "--text", "补充要求：仅授权阶段一", "--wait")
@@ -2501,6 +2551,57 @@ time.sleep(0.7)
         self.assertIn("PostInvocation", merged["dev-agents-controller"])
         self.assertIn("Stop", merged["dev-agents-controller"])
         subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
+
+
+class OrcaHubTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = pathlib.Path(tmp.name)
+        self.hub = self.home / "Orca-Hub"
+        self.env = dict(os.environ, ORCA_CLI_COMMAND="", HOME=tmp.name, DEV_AGENTS_CONFIG_DIR=tmp.name,
+                        PATH=tmp.name + os.pathsep + os.environ["PATH"])
+        cli = self.home / "orca"
+        cli.write_text('#!/usr/bin/env python3\nimport json,sys\nprint(json.dumps([sys.argv[1:],sys.stdin.read()]))\n')
+        cli.chmod(0o700)
+
+    def invoke(self, *args, success=True):
+        p = subprocess.run([SCRIPT.with_name("orca-hub"), *args], env=self.env, input="", capture_output=True, text=True)
+        self.assertEqual(p.returncode == 0, success, p.stderr)
+        return p.stdout
+
+    def test_unmanaged_folder(self):
+        self.hub.mkdir()
+        path = self.hub / "AGENTS.md"
+        path.write_text("私人规则")
+        self.invoke("install", success=False)
+        self.assertEqual(path.read_text(), "私人规则")
+
+    def test_start_and_restore(self):
+        self.invoke("install")
+        for path in [self.hub / "projects.md", self.hub / "state/run_1.md"]:
+            path.write_text("原记录")
+            self.invoke("install")
+            self.assertEqual(path.read_text(), "原记录")
+        for agent, filename in zip(("claude", "codex", "antigravity"), ("CLAUDE.md", "AGENTS.md", "GEMINI.md")):
+            cmd, _ = json.loads(self.invoke("start", agent, "检查恢复"))
+            self.assertIn(agent, cmd)
+            self.assertIn((self.hub / filename).read_text(), cmd[cmd.index("--prompt")+1])
+            self.assertIn("run-current", cmd[cmd.index("--prompt")+1])
+
+    def test_worker_roles(self):
+        self.invoke("install")
+        brief = self.home / "task"
+        brief.write_text("核对本轮")
+        for role, expected in [("review", "正式 PR 评审主会话"), ("draft", "PUBLISH_AUTHORIZED=no"),
+                               ("analysis", "只读分析"), ("implement", "不自审"), ("verify", "报告测试")]:
+            cmd, body = json.loads(self.invoke("worker", role, "codex", "验证", brief, "--worktree", "current"))
+            self.assertEqual(cmd[:2], ["orchestration", "worker-start"])
+            self.assertIn("--keep-open", cmd)
+            self.assertIn(expected, body.split("核对本轮")[0])
+            self.assertIn("不代发评论", body)
+            self.assertEqual("## 端到端验收" in body, role in ("implement", "verify"))
+        self.invoke("worker", "implement", "claude", "开发", brief, "--worktree", "new-top-level", success=False)
 
 
 if __name__ == "__main__":
