@@ -612,8 +612,6 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                 raise ValueError("独立 Claude 咨询仅支持中断后在原主机续接，方案评议请使用 plan-review")
             if attachments or adopt_branch:
                 raise ValueError("Claude 咨询续接不接收附件或分支")
-        if state.get("prepared_from") and prepared_round is None and os.getenv("DEV_AGENTS_CONTROLLER"):
-            raise ValueError("请先续接原需求负责人，再用 implement 交给原实施 Agent")
         if (intent or consultation or review_required or user_decision or owner) and state.get("purpose") != "requirement":
             raise ValueError("需求续接选项仅用于 prepare 需求任务")
         awaiting = (state.get("purpose") == "requirement" and state["status"] == "done"
@@ -1668,8 +1666,7 @@ def launch_claude(resume=None, background=False):
     # Claude 仅从 user 来源读取本人已确认的后台权限声明，不能用内联 settings 代替。
     return subprocess.call([binary("claude"), "--model", CLAUDE_CONTROLLER_MODEL,
                             "--effort", CLAUDE_CONTROLLER_EFFORT, "--permission-mode", "bypassPermissions",
-                            "--tools", "Bash,Read,TaskOutput,TaskStop,AskUserQuestion",
-                            "--strict-mcp-config", "--setting-sources", "user",
+                            "--setting-sources", "user",
                             "--settings", json.dumps({"hooks": hooks, "viewMode": "default", "verbose": False}),
                             "--append-system-prompt", prompt, *options], cwd=WORKSPACE, env=environment)
 
@@ -2146,8 +2143,6 @@ def main():
             return reconnect_claude()
         return launch_claude(args.resume, args.bg)
     if args.command in START_COMMANDS or args.command in {"resume", "implement", "plan-review"}:
-        if args.command in {"start", "ask-agy"} and os.getenv("DEV_AGENTS_CONTROLLER"):
-            raise ValueError("主会话先用 prepare 交给独立负责人，再用 implement 派发")
         if args.command == "resume":
             state = resume_with_pending(args)
         elif args.command == "plan-review":

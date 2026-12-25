@@ -19,7 +19,7 @@ flowchart TD
     E -.-> G
 ```
 
-- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色；`PreToolUse` Hook 约束总管的工具操作。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
+- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色；`PreToolUse` Hook 为调度命令提供快捷处理，普通工具沿用原生权限。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
 - 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
 - 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，同稿复用评议，实质修订用 `--review-required`。通常一至两轮，次数只作提醒。收到独立同意，或对已接回的阻断意见取得用户明确决定（`resume <原需求ID> --user-decision --text "用户原话及范围" --wait`）后，由原负责人核对并返回 READY 才能实施。决定只覆盖本轮，不替代实际授权、验收或 PR 评审。
 - 断线后用 `dev-agents list --actionable` 核对待办，补充在成功回执后确认。只读负责人额度异常的切换与原会话恢复见 [总管规则](controller.md#断线与失败恢复)。
@@ -43,7 +43,7 @@ Claude 总管可用 `dev-agents claude --resume` 前台选择会话，或追加�
 
 macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-resume.command) 即可接回总管，也可以把文件复制到桌面。对应命令为 `dev-agents claude --reconnect`。启动 Hook 在状态目录的 `claude-controllers/` 下以会话 UUID 登记空文件。只自动接回当前工作台已登记的后台总管，多条时选择序号，无匹配或列表不可用时打开历史选择。旧版未登记的活动会话用 `claude attach <ID>`。用新启动参数恢复已有后台记录时 Claude 可能生成会话副本，以实际返回的 ID 为准。
 
-运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色并约束工具，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求默认由独立 Claude Sonnet High 负责；日志告警、实时数据库、服务、GitHub PR 或 Git 历史等需命令取证的只读新需求优先交给独立 agy。复杂方案由另一模型交叉评议；已有或用户指定的 Claude 需求负责人可由独立 agy 补证并在原 Claude 会话收敛。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
+运行 `dev-agents` 打开 agy 总管，运行 `dev-agents claude` 打开 Claude 总管（Sonnet High，可通过 `claude_controller_effort` 配置）。两者使用同一个任务状态目录，接手历史需求时延续原负责人和 worktree。Claude 总管使用原生生命周期 Hook 恢复角色，自动批准已许可的调度与跟踪操作，并允许读取当前会话的后台命令输出；新需求默认由独立 Claude Sonnet High 负责；日志告警、实时数据库、服务、GitHub PR 或 Git 历史等需命令取证的只读新需求优先交给独立 agy。复杂方案由另一模型交叉评议；已有或用户指定的 Claude 需求负责人可由独立 agy 补证并在原 Claude 会话收敛。Codex 实施继承 `DEV_AGENTS_PR_REVIEWER=agy` 的评审偏好，供支持该配置的本机 PR 评审工具使用。
 
 首次使用编辑 `~/Dev-Hub/GEMINI.md`，填写自己的项目路径、简称、开发基线和交付规则。然后在总管对话中直接描述需求，例如：
 
@@ -137,7 +137,7 @@ dev-agents run-heavy -- python3 package.py
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 
-Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管使用调度 Hook 与明确工具清单，权限校验异常或超时返回阻断；本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施沿用 `accept-edits`，只读任务沿用 plan。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
+Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管保留调度 Hook 和用户附件核验，不再额外限定工具清单，权限校验异常或超时返回阻断；本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施沿用 `accept-edits`，只读任务沿用 plan。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
 
 联网不代表授权外部写入。只读任务禁止更改远端数据、提交评论或传出凭据。文件沙箱不能阻止远程写操作，建议使用只读凭据。总管分工、生产操作授权和独立评审不变。
 

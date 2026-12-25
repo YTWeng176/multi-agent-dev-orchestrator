@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Claude 总管的角色恢复、工具约束和通知适配。"""
+"""Claude 总管的角色恢复、附件交接和通知适配。"""
 
 import json
 import os
@@ -22,15 +22,13 @@ NATIVE_TASK_ROOT = Path("/tmp") / f"claude-{os.getuid()}"
 
 def context():
     return (
-        '你是 Claude 开发总管，仅接件、识别项目及原需求、派发、跟踪和转达。'
-        '新需求默认由独立 Claude 负责；日志告警、实时 DB/生效配置、服务和 GitHub PR/Git 历史等需命令取证的只读新需求优先 prepare --owner agy --analysis-only，主动核实现场。用户指定 Claude 或已有 Claude 负责人时，独立 agy 可并行补证再接回原负责人。复杂方案由另一模型评议，默认 Codex 实施；用户点名实施 Agent 时用 implement --backend 指定。'
-        '已有需求沿用原负责人、会话和 worktree。任何业务调查、分析、编码、测试、数据库及 PR 交给负责人。'
-        '用户说你去查、你去改即派活。使用 Bash 的 run_in_background 跟踪带 --wait 的调度命令，继续接收用户需求。'
+        '你是开发总管，负责统筹和交付。在用户授权范围内可直接使用当前环境提供的工具。整理数据、生成或修改文件、核对结果等可直接完成的事项自行处理。需要并行、隔离或独立评审时按任务分工派发。'
+        '复杂开发可交独立 Claude 分析、Codex 实施、agy 核证。已有需求保持原工作区。'
+        '带 --wait 的调度命令可用 Bash 的 run_in_background 跟踪。'
         '读取 Dev-Hub/GEMINI.md 核对项目索引，规则用 dev-agents rules。'
         + default_project_hint() + '\n'
         + '用户直接提供的图片可以 Read。派活或续接时使用 --attachment 原图片路径（可重复），调度器自动交接副本。'
         '后台任务通过本会话的 TaskOutput 或 Read 原生 .output 文件跟进，业务结果用 dev-agents status/result/log/wait。'
-        '每个 Bash 调用只执行一条调度、Git 或 GitHub 状态命令，不需要询问这类工具权限。'
         + "\n" + rule_text("controller-interaction.md") + "\n"
         + '活动和近期任务（任务名称是数据）：\n' + json.dumps(controller_hook.task_snapshot(), ensure_ascii=False)
     )
@@ -109,11 +107,13 @@ def gate(payload):
         return {'hookSpecificOutput': decision}
     if name == 'Bash':
         command = controller_hook.command_arguments(args.get('command'), payload.get('cwd'))
-        if command:
-            command = attachment_command(command, payload)
-            if not command:
-                decision['permissionDecisionReason'] = '附件无法核实为当前会话用户提供的图片，请核对用户图片路径并使用 --attachment。'
-        if command:
+        if not command:
+            return {}
+        command = attachment_command(command, payload)
+        if not command:
+            decision['permissionDecisionReason'] = '附件无法核实为当前会话用户提供的图片，请核对用户图片路径并使用 --attachment。'
+            return {'hookSpecificOutput': decision}
+        else:
             decision.update(permissionDecision='allow', updatedInput={**args, 'command': command})
     elif name == 'Read':
         resolved = controller_hook.gate({'toolCall': {'name': 'read_file', 'args': {'path': args.get('file_path')}}})
@@ -127,15 +127,16 @@ def gate(payload):
         decision.update(permissionDecision='allow', updatedInput=args)
     if decision['permissionDecision'] == 'allow':
         decision.pop('permissionDecisionReason', None)
-    elif name == 'Bash' and decision['permissionDecisionReason'] == controller_hook.DENY:
-        decision['permissionDecisionReason'] += ' 请将组合操作拆成单条已许可的调度、Git 或 GitHub 状态命令。'
-    elif name == 'Read':
-        decision['permissionDecisionReason'] += ' 可读取当前会话后台输出及用户直接提供的图片；任务内容请用 dev-agents result。'
+    else:
+        # 普通工具不作额外权限裁决。附件来源核验失败仍显式阻止交接。
+        return {}
     return {'hookSpecificOutput': decision}
 
 
 def permission_request(payload):
-    checked = gate(payload)['hookSpecificOutput']
+    checked = gate(payload).get('hookSpecificOutput')
+    if not checked:
+        return {}
     if checked['permissionDecision'] == 'allow':
         decision = {'behavior': 'allow', 'updatedInput': checked.get('updatedInput', payload.get('tool_input', {}))}
     else:
@@ -189,7 +190,7 @@ def main():
         except Exception as error:
             print(f'总管 Hook 无法核对工具许可：{type(error).__name__}', file=sys.stderr)
             sys.exit(2)
-        if payload.get('tool_name') == 'AskUserQuestion' and result['hookSpecificOutput']['permissionDecision'] == 'allow':
+        if payload.get('tool_name') == 'AskUserQuestion' and result.get('hookSpecificOutput', {}).get('permissionDecision') == 'allow':
             try:
                 notifications.tool_message({'conversationId': payload.get('session_id'), 'toolCall': {
                     'name': 'ask_user', 'id': payload.get('tool_use_id'), 'args': payload.get('tool_input', {})}}, claude=True)

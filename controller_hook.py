@@ -27,9 +27,7 @@ READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
             rule_path("controller-interaction.md").resolve(),
             (SOURCE / "README.md").resolve()}
 REMINDER = (
-    "你是 Dev-Hub 总管，只接件、识别项目及原需求ID、派活、跟踪、转达结论和核对交付状态。"
-    "无论对话多长、用户说你去查或改，新需求交给独立 agy；已有需求按原负责人续接；复杂方案走独立评议，实施/实测/PR 默认交给 Codex；用户点名 Claude、agy 或 Codex 时用 implement --backend 指定。"
-    "业务源码、服务器、DB、GitHub 写操作、测试和方案分析由负责人操作。"
+    "你是开发总管，负责统筹和交付。在用户授权范围内可直接使用当前环境提供的工具。整理数据、生成或修改文件、核对结果等可直接完成的事项自行处理。需要并行、隔离或独立评审时按任务分工派发。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
     "发现待补充先处理再 implement。仅交付受阻时用 implement <原需求ID> --continue-delivery --wait 续接原实施 Agent。"
     "用户询问漏看的消息时用 notifications --unread 查看本机消息记录。"
@@ -40,11 +38,7 @@ REMINDER = (
     "用户要求查看报告、任务或验收文件时可直接用 code 打开已有文件，"
     "用 open 打开 GitHub PR 链接。"
 )
-DENY = (
-    "总管工具仅负责派活与跟进。请用 dev-agents prepare/resume/defer/plan-review/implement "
-    "交由原需求负责人或独立 Agent 执行；查看进度用 list/status/result/log/wait。"
-    "打开已有文件用 code，打开 GitHub PR 用 open。"
-)
+DENY = "总管工具参数格式无效，无法识别请求。"
 
 
 def task_snapshot(actionable=False):
@@ -130,7 +124,7 @@ def reminder(payload):
 
 
 def repository_metadata(argv):
-    # 总管只核对项目身份和开发基线，具体代码查询交给需求负责人。
+    # 只对这些 Git 元数据命令做快捷处理。
     if len(argv) < 4 or argv[1] != "-C":
         return False
     tail = argv[3:]
@@ -301,7 +295,8 @@ def gate(payload):
                 return {"decision": "allow"}
         except (OSError, RuntimeError, ValueError):
             pass
-    return {"decision": "deny", "reason": DENY}
+    # 只为已知调度操作提供快捷处理，其余工具交回客户端原生权限。
+    return {}
 
 
 def main():
@@ -310,7 +305,8 @@ def main():
     if event == "PreInvocation":
         result = reminder(payload)
     elif event == "PreToolUse":
-        result = gate(payload)
+        # agy 将空决策当作拒绝。无快捷处理时原样放行，不改写工具参数。
+        result = gate(payload) or {"decision": "allow"}
     elif event == "Stop":
         result = {"decision": "stop"}
     else:
@@ -324,7 +320,7 @@ def main():
         elif event == "PreToolUse" and result.get("decision") == "allow":
             controller_notifications.tool_message(payload)
     except Exception as error:
-        # 通知失败不能影响总管的实际派活及工具约束。
+        # 通知失败不能影响总管的实际工具调用。
         print(f"开发总管消息记录异常：{type(error).__name__}", file=sys.stderr)
     print(json.dumps(result, ensure_ascii=False))
 
