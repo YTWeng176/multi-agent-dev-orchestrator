@@ -1,5 +1,6 @@
 """通过 OpenSSH 主连接复用用户在终端完成的认证，不托管密码。"""
 import fcntl
+import json
 import hashlib
 import socket
 import shlex
@@ -32,6 +33,16 @@ def targets(settings, root):
         key = hashlib.sha256(f"{alias}:{target}:{port}".encode()).hexdigest()[:24]
         result[alias] = (target, port, Path(root) / "ssh" / key)
     return result
+
+
+def open_terminal(script):
+    # LaunchServices 冷启动会继承调用者环境。不要把调度器身份或任务环境带入用户终端。
+    launch_env = {key: os.environ[key] for key in
+                  ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")
+                  if key in os.environ}
+    launch_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
+                   env=launch_env, timeout=10, check=True)
 
 
 def worker_context(orca_coordinator=False):
@@ -85,13 +96,7 @@ def wait_for_login(path, alias, active, worker):
             script.chmod(0o700)
             print(f"等待 {alias} 的独立终端认证，最多 5 分钟，成功后自动继续", file=sys.stderr, flush=True)
             try:
-                # LaunchServices 冷启动会继承调用者环境。不要把调度器身份或任务环境带入用户终端。
-                launch_env = {key: os.environ[key] for key in
-                              ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")
-                              if key in os.environ}
-                launch_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-                subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
-                               env=launch_env, timeout=10, check=True)
+                open_terminal(script)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError(f"无法打开独立终端，{manual}") from exc
             while time.monotonic() < deadline:
@@ -108,7 +113,16 @@ def guidance(settings, root):
     if not aliases:
         return ""
     cli = shlex.quote(str(Path(__file__).resolve().with_name("dev-agents")))
-    return (f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
+    try:
+        desks = json.loads((CONFIG_DIR / "ops-desks.json").read_text())
+    except (OSError, ValueError):
+        desks = {}
+    registered = [name for name in aliases if isinstance(desks, dict) and name in desks]
+    prefix = ""
+    if registered:
+        prefix = (f"仅对常驻工作台别名 {', '.join(registered)} 的状态、日志统计和身份查询优先回报 OPS_REQUEST 别名 指标，"
+                  "由总管安排运维角色，不从业务 Worker 另开 SSH 或自动重试。其他 SSH 任务按下列规则。")
+    return (prefix + f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
             f"实际执行 {cli} ssh <别名> [只读远端命令]，菜单模式不带命令。"
             "核对脱敏结果，不只交命令。无主连接时向总管报告 SSH_WAIT <别名> 和未完成步骤，"
             "不自行认证或重放结果不明的操作，不索取或输出凭据。")

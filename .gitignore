@@ -10,3 +10,4 @@ worktrees/
 jobs/
 .env
 .env.*
+ops-desks.json
