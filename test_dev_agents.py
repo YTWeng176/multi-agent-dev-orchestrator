@@ -2065,6 +2065,14 @@ time.sleep(0.7)
                                           input=json.dumps(payload), env=self.env, text=True)
             self.assertEqual(json.loads(raw), {"decision": "allow"})
 
+    def test_agy_new_user_turn_resets_invocation_number(self):
+        import controller_hook
+        from unittest.mock import patch
+        with patch.object(controller_hook, "task_snapshot", return_value=[]) as snapshot:
+            for steps in (1, 4, 7):
+                controller_hook.reminder({"invocationNum": 0, "initialNumSteps": steps})
+            snapshot.assert_called_once_with()
+
     def test_controller_hook_restores_role_and_defers_native_tools(self):
         import controller_hook
         from unittest.mock import patch

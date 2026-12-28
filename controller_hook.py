@@ -96,9 +96,14 @@ def task_snapshot(actionable=False):
     return active + queued + others[:8] + recent[:4]
 
 
+def first_invocation(payload):
+    # agy 每次收到用户消息都会重置 invocationNum，首条消息已有一个输入步骤。
+    return payload.get("invocationNum", 0) == 0 and payload.get("initialNumSteps", 1) in (0, 1)
+
+
 def reminder(payload):
     message = "保持开发总管角色。上下文不完整时先读 dev-agents rules，按原任务 ID 核实后续接。"
-    if payload.get("invocationNum", 0) == 0:
+    if first_invocation(payload):
         message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
         message += (
             "\n完整规则用 dev-agents rules 读取。以下是磁盘上活动及近期需求记录，"
