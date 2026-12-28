@@ -85,8 +85,13 @@ def wait_for_login(path, alias, active, worker):
             script.chmod(0o700)
             print(f"等待 {alias} 的独立终端认证，最多 5 分钟，成功后自动继续", file=sys.stderr, flush=True)
             try:
+                # LaunchServices 冷启动会继承调用者环境。不要把调度器身份或任务环境带入用户终端。
+                launch_env = {key: os.environ[key] for key in
+                              ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")
+                              if key in os.environ}
+                launch_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
                 subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
-                               timeout=10, check=True)
+                               env=launch_env, timeout=10, check=True)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError(f"无法打开独立终端，{manual}") from exc
             while time.monotonic() < deadline:

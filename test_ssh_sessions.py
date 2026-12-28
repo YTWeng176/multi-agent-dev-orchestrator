@@ -103,6 +103,9 @@ class SessionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.object(ssh.sys, "platform", "darwin"), \
                 patch.object(ssh.subprocess, "run") as launch:
             def inspect(argv, **kw):
+                self.assertEqual(kw["env"]["PATH"], "/usr/bin:/bin:/usr/sbin:/sbin")
+                self.assertFalse(set(kw["env"]) & {"DEV_AGENTS_CONTROLLER", "ORCA_TERMINAL_HANDLE",
+                                                  "ORCA_CLI_COMMAND", "TEST_TASK_VALUE"})
                 self.assertEqual(argv[:4], ["/usr/bin/open", "-g", "-b", "com.apple.Terminal"])
                 script = pathlib.Path(argv[-1])
                 self.assertEqual(script.stat().st_mode & 0o777, 0o700)
@@ -111,8 +114,9 @@ class SessionTest(unittest.TestCase):
                 self.assertNotIn("example.invalid", script.read_text())
                 (script.parent / "failed").touch()
             launch.side_effect = inspect
-            with self.assertRaisesRegex(ValueError, "登录失败"):
-                ssh.run(self.settings, root, "ssh-ready", "demo", [])
+            with patch.dict(ssh.os.environ, DEV_AGENTS_CONTROLLER="1", ORCA_TERMINAL_HANDLE="terminal",
+                            ORCA_CLI_COMMAND="orca", TEST_TASK_VALUE="example"), self.assertRaisesRegex(ValueError, "登录失败"):
+                ssh.run(self.settings, root, "ssh-ready", "demo", [], orca_coordinator=True)
             self.assertEqual(launch.call_count, 1)
             self.assertFalse(pathlib.Path(launch.call_args.args[0][-1]).exists())
 
