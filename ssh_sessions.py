@@ -34,12 +34,18 @@ def targets(settings, root):
     return result
 
 
-def wait_for_login(path, alias, active):
+def worker_context(orca_coordinator=False):
+    # Orca 的终端和结构化会话没有统一的 Worker 标记。仅由 orca-hub 显式发起总管预检。
+    return bool(os.getenv("DEV_AGENTS_WORKER") or (not orca_coordinator and any(
+        os.getenv(name) for name in ("ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND"))))
+
+
+def wait_for_login(path, alias, active, worker):
     """Only the original caller continues. Never queue a remote command for replay."""
     if active():
         return 0
     manual = f"请在本机终端执行 dev-agents ssh-login {alias}"
-    if os.getenv("DEV_AGENTS_WORKER"):
+    if worker:
         raise ValueError(f"SSH_WAIT {alias}，交由总管在原任务续接前执行 ssh-ready")
     if sys.platform != "darwin":
         raise ValueError(manual)
@@ -103,17 +109,20 @@ def guidance(settings, root):
             "不自行认证或重放结果不明的操作，不索取或输出凭据。")
 
 
-def run(settings, root, action, alias, command, keychain=False):
+def run(settings, root, action, alias, command, keychain=False, *, orca_coordinator=False):
     info = targets(settings, root).get(alias)
     if not info:
         raise ValueError("未登记 SSH 别名，请检查本机 settings.json 的 ssh_targets")
     target, port, path = info
     directory = path.parent
+    worker = worker_context(orca_coordinator)
     if action == "ssh-login":
+        if worker:
+            raise ValueError(f"SSH_WAIT {alias}，只允许本人在独立本机交互终端登录")
         require_terminal()
         if os.getenv("DEV_AGENTS_SSH_TARGET", path.name) != path.name:
             raise ValueError("登录目标已变化，请重新核对")
-    if action == "ssh-login" or (action == "ssh-ready" and not os.getenv("DEV_AGENTS_WORKER")):
+    if action == "ssh-login" or (action == "ssh-ready" and not worker):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.exists() and (directory.is_symlink() or directory.stat().st_uid != os.getuid()
                                or directory.stat().st_mode & 0o077):
@@ -135,7 +144,7 @@ def run(settings, root, action, alias, command, keychain=False):
             [*base, "-O", "check", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
     if action == "ssh-ready":
-        status = wait_for_login(path, alias, active)
+        status = wait_for_login(path, alias, active, worker)
         print(f"{alias} SSH 主连接已就绪", file=sys.stderr)
         return status
     if action == "ssh-login":
@@ -154,7 +163,7 @@ def run(settings, root, action, alias, command, keychain=False):
                                      env=dict(os.environ, SSH_ASKPASS_REQUIRE="never"))
             return status or subprocess.call([*base, "-O", "check", target])
     if not active():
-        if os.getenv("DEV_AGENTS_WORKER"):
+        if worker:
             raise ValueError(f"SSH_WAIT {alias}，请总管核实后通过 --ssh-ready 续接")
         raise ValueError(f"没有有效的 SSH 主连接，请在本机终端运行 dev-agents ssh-login {alias} 后续接原任务")
     # check 和打开通道之间可能断线，禁止 SSH 自动回退到新的 TCP 登录。

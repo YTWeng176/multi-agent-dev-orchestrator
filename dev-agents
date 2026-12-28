@@ -231,9 +231,7 @@ def resume_with_pending(args):
             text = "\n\n".join(filter(None, (text, input_text(args))))
         if not text and (args.attachment or args.intent or args.restore_owner):
             raise ValueError("附件、授权变更或切回负责人时请说明本次补充")
-        if args.ssh_ready:
-            text += f"\n已核对 SSH 别名 {args.ssh_ready}，仅继续原授权内尚未完成的只读取证。"
-        state = resume_job(job, text, args.timeout, intent=args.intent,
+        state = resume_job(job, text, args.timeout, intent=args.intent, ssh_ready=args.ssh_ready,
                            consultation=args.consultation, review_required=args.review_required,
                            pending_count=len(notes), restore_owner=args.restore_owner, user_decision=args.user_decision, owner=args.owner,
                            attachments=[path for note in notes for path in note.get("attachments", [])] + args.attachment)
@@ -389,11 +387,12 @@ def start(args):
     text = input_text(args)
     if getattr(args, "ssh_ready", None) is not None:
         ssh_sessions.run(SETTINGS, ROOT, "ssh-ready", args.ssh_ready, [])
-        text += f"\n已核对 SSH 别名 {args.ssh_ready}，仅执行原授权内的只读取证。"
     backend, _ = START_COMMANDS[args.command]
     if args.command == "prepare":
         backend = args.owner or ("claude" if os.getenv("DEV_AGENTS_CONTROLLER_BACKEND") == "claude" else "agy")
     state = new_job(backend, args.name, args.timeout, default_timeout=600 if args.command == "ask-claude" else 3600)
+    if getattr(args, "ssh_ready", None):
+        state["ssh_ready"] = args.ssh_ready
     job_id = state["id"]
     if backend == "codex" or args.command == "prepare":
         binary(backend)
@@ -626,7 +625,8 @@ def implement(args):
 
 def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_session=None,
                consultation=None, review_required=False, adopt_branch=None, attachments=(), implementation_backend=None,
-               controller_backend=None, pending_count=0, restore_owner=False, user_decision=False, owner=None, pr_reviewer=None):
+               controller_backend=None, pending_count=0, restore_owner=False, user_decision=False, owner=None, pr_reviewer=None,
+               ssh_ready=None):
     with (job / "lease").open("a") as lease:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -775,6 +775,10 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
         state.pop("recovery", None)
         state.pop("delivery_closed", None)
         state.pop("delivery_verified", None)
+        # 登录信息只属于本轮调度，不计入用户补充、评议或决定。
+        state.pop("ssh_ready", None)
+        if ssh_ready:
+            state["ssh_ready"] = ssh_ready
         state["pending_count"] = pending_count
         previous_handoff = state.pop("handoff_status", None)
         state.update(round=number, result=str(folder / "result.md"), log=str(folder / "events.log"))
@@ -1208,6 +1212,8 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
     if shell_capable and state.get("host", "local") == "local" and worktree:
         ssh_help = ssh_sessions.guidance(SETTINGS, ROOT)
         if ssh_help:
+            if state.get("ssh_ready"):
+                ssh_help += f"\n本轮已核对 SSH 别名 {state['ssh_ready']}，仅继续原授权内的只读取证。"
             prompt = ssh_help + "\n" + prompt
     if state.get("read_only", True) and state.get("host", "local") == "local":
         prompt = ("只读取证，可用已授权的网络和可用工具核对事实。禁止修改文件、远程数据或发布评论，"

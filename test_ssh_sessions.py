@@ -123,6 +123,16 @@ class SessionTest(unittest.TestCase):
                 ssh.run(self.settings, root, "ssh-ready", "demo", [])
             self.assertEqual(launch.call_count, 1)
 
+    def test_orca_worker_missing_master_never_prompts(self):
+        for key in ("ORCA_AGENT_SESSION_ID", "ORCA_TERMINAL_HANDLE", "ORCA_CLI_COMMAND"):
+            with patch.dict(ssh.os.environ, {key: "test"}, clear=True), tempfile.TemporaryDirectory(dir="/tmp") as root, \
+                    patch.object(ssh.subprocess, "run") as launch:
+                for action in ("ssh", "ssh-ready", "ssh-login"):
+                    with self.assertRaisesRegex(ValueError, "SSH_WAIT demo"):
+                        ssh.run(self.settings, root, action, "demo", [])
+                self.assertFalse(ssh.worker_context(orca_coordinator=True))
+                launch.assert_not_called()
+
     def test_ready_worker_only_reports_missing_connection(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.dict(ssh.os.environ, DEV_AGENTS_WORKER="test"), \
                 patch.object(ssh.subprocess, "run") as launch:

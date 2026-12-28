@@ -2148,6 +2148,36 @@ time.sleep(0.7)
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual(implementation["prepared_from"], plan["id"])
 
+    def test_ssh_note_never_counts_as_user_input(self):
+        def ready(*args):
+            code = ("import runpy,sys;sys.path.insert(0,sys.argv[1]);sys.argv=sys.argv[2:];"
+                    "import ssh_sessions;ssh_sessions.run=lambda *args:0;"
+                    "runpy.run_path(sys.argv[0],run_name='__main__')")
+            return subprocess.run([sys.executable, "-c", code, str(SCRIPT.parent), str(SCRIPT), "resume",
+                                   plan["id"], "--ssh-ready", "demo", "--wait", *args],
+                                  cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=45)
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        self.assertIn("没有可接回", ready().stderr)
+        self.fake_plan_reviewer("AGREE\n独立意见")
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+        state = pathlib.Path(review["run_dir"]) / "state.json"
+        before = state.read_text()
+        state.write_text(json.dumps(dict(json.loads(before), status="running")))
+        import fcntl
+        with (state.parent / "lease").open("a") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            self.assertIn("评议尚在运行", ready().stderr)
+        state.write_text(before)
+        result = ready()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["review_verdict"], "AGREE")
+        self.assertNotIn("已核对 SSH", (pathlib.Path(plan["run_dir"]) / "round-2/task.md").read_text())
+        plan = self.prepare("NEEDS_REVIEW\n方案")
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n需要选择")
+        self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait")
+        self.assertEqual(ready().returncode, 0)
+        self.assertIn("用户拍板", ready("--user-decision").stderr)
+
     def test_ssh_preflight_failure_does_not_advance_task(self):
         plan = self.prepare("READY\n任务书")
         state = pathlib.Path(plan["run_dir"]) / "state.json"

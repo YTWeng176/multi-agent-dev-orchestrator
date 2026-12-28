@@ -54,6 +54,13 @@ def install():
     print(HUB)
 
 
+def ensure_ssh(alias):
+    try:
+        return ssh_sessions.run(SETTINGS, STATE_DIR, "ssh-ready", alias, [], orca_coordinator=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc))
+
+
 def worker(args):
     if not re.search(r"[一-鿿]", args.title):
         raise SystemExit("请使用中文任务标题")
@@ -68,10 +75,7 @@ def worker(args):
     sections = ["本次仅作 Worker，禁止递归担任总管。", ROLES[args.role], task,
                 (HUB / "delivery-policy.md").read_text()]
     if args.ssh_ready is not None:
-        try:
-            ssh_sessions.run(SETTINGS, STATE_DIR, "ssh-ready", args.ssh_ready, [])
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise SystemExit(str(exc))
+        ensure_ssh(args.ssh_ready)
         sections.append(f"已核对 SSH 别名 {args.ssh_ready}，仅执行原授权内的只读取证。")
     sections.append(ssh_sessions.guidance(SETTINGS, STATE_DIR))
     if args.role in ("implement", "verify"):
@@ -89,6 +93,7 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("install")
+    commands.add_parser("ssh-ready", help="总管续接原 Worker 前等待本人登录").add_argument("alias")
     launch = commands.add_parser("start")
     launch.add_argument("agent", choices=AGENTS, nargs="?", default="claude")
     launch.add_argument("task", nargs="?", default="待命，不派发任务。")
@@ -104,6 +109,8 @@ def main():
     args = parser.parse_args()
     if args.action == "install":
         return install()
+    if args.action == "ssh-ready":
+        return ensure_ssh(args.alias)
     if args.action == "worker":
         return worker(args)
     prompt = (HUB / "AGENTS.md").read_text() + "\n\n本次需求：\n" + args.task
