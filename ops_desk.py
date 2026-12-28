@@ -109,7 +109,12 @@ def measure(proc, item, probe):
                 raise ValueError("目标身份不匹配，停止工作台")
             if code:
                 return {"error": "Compose 服务未唯一匹配" if code == 43 else f"只读指标不可用（退出码 {code}）"}
-            return parse_result(probe, match[1].decode().strip())
+            try:
+                return parse_result(probe, match[1].decode().strip())
+            except ValueError:
+                if probe == "identity":
+                    raise ValueError("无法核实目标身份，停止工作台") from None
+                return {"error": "指标格式异常，未转交原始输出"}
     raise ValueError("响应超出上限，停止工作台")
 
 
@@ -255,6 +260,20 @@ def ensure(alias, path, orca):
             raise ValueError("已有工作台启动未成功，未重复请求")
         if request(path, "ping"):
             return
+        # 手动打开或前一轮仍在选目标时，共用原窗口。
+        with path.with_suffix(".owner").open("a") as owner:
+            try:
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                while time.monotonic() < end:
+                    if request(path, "ping"):
+                        return
+                    try:
+                        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(.5)
+                raise ValueError("原窗口尚未就绪或已退出，未重复启动")
         with tempfile.TemporaryDirectory(dir=path.parent) as folder:
             script = Path(folder) / f"Ops-{alias}.command"
             cmd = shlex.join([sys.executable, str(SOURCE / "dev-agents"), "ops-open", alias, "--expected", path.name])

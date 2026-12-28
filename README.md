@@ -205,3 +205,31 @@ dev-agents 新开发需求以 delivery_policy=1 标识，使用相同的 deliver
 dev-agents prepare "核对服务" --repo "$PWD" --ops office status --owner claude --text "核对服务健康状态" --wait
 ./orca-hub worker ops antigravity "分析日志" brief.md --worktree current --ops office logs
 ```
+
+### 工作台的启动、交接与失败处理
+
+```mermaid
+flowchart TD
+    A["Orca 或 dev-agents 总管核对授权与登记"] --> B{"本机工作台已就绪？"}
+    B -->|是| Q
+    B -->|否| C{"同一目标正在启动？"}
+    C -->|是| W["等待原窗口，最长 5 分钟"]
+    C -->|否| D
+    W -->|就绪| Q
+    W -->|超时或退出| F["本次不派单，不重复开窗"]
+    subgraph terminal["独立系统终端 · 用户掌握认证"]
+        D["用户认证并选择目标"] --> E["看到目标 shell 后按 Ctrl+］"]
+    end
+    subgraph desk["本机工作台 · 单一进程持有 SSH"]
+        E --> H{"核对目标身份"}
+        H -->|通过| Q["本机同一用户的 Unix socket 串行取数"]
+        H -->|失败| X["停止专用工作台，结果不重放"]
+        Q --> J["在目标端再次核对身份并执行固定指标"]
+        J -->|身份不符、超时、断开或响应过大| X
+        J -->|非唯一容器或指标格式异常| R["本次失败，保留工作台"]
+        J -->|有效| K["仅返回结构化结果"]
+    end
+    K --> M["总管按偏好派给运维模型，只读分析"]
+```
+
+交接前取消或登录失败时本次启动结束。客户端等待超时不会主动关闭另一方的窗口。模型不参与认证。dev-agents 显式指定 `--owner` 时固定后端，默认选择的后端在尚未使用工具且额度耗尽时可按原规则回退一次，沿用已采集的指标。

@@ -1,5 +1,6 @@
 """通过 OpenSSH 主连接复用用户在终端完成的认证，不托管密码。"""
 import fcntl
+import json
 import hashlib
 import socket
 import shlex
@@ -112,9 +113,16 @@ def guidance(settings, root):
     if not aliases:
         return ""
     cli = shlex.quote(str(Path(__file__).resolve().with_name("dev-agents")))
-    return ("已登记常驻工作台的状态、日志统计和身份查询优先回报 OPS_REQUEST 别名 指标，"
-            "由总管安排运维角色，不从业务 Worker 另开 SSH 或自动重试。其他 SSH 任务按下列规则。"
-            f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
+    try:
+        desks = json.loads((CONFIG_DIR / "ops-desks.json").read_text())
+    except (OSError, ValueError):
+        desks = {}
+    registered = [name for name in aliases if isinstance(desks, dict) and name in desks]
+    prefix = ""
+    if registered:
+        prefix = (f"仅对常驻工作台别名 {', '.join(registered)} 的状态、日志统计和身份查询优先回报 OPS_REQUEST 别名 指标，"
+                  "由总管安排运维角色，不从业务 Worker 另开 SSH 或自动重试。其他 SSH 任务按下列规则。")
+    return (prefix + f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
             f"实际执行 {cli} ssh <别名> [只读远端命令]，菜单模式不带命令。"
             "核对脱敏结果，不只交命令。无主连接时向总管报告 SSH_WAIT <别名> 和未完成步骤，"
             "不自行认证或重放结果不明的操作，不索取或输出凭据。")

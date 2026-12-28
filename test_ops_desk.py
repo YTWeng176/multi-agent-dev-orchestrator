@@ -107,3 +107,71 @@ esac
                     self.assertNotIn("example.invalid", body)
                     self.assertNotIn("ssh-login", body)
                 future.result()
+
+    def test_registered_guidance(self):
+        ssh = desk.ssh_sessions
+        settings = {"ssh_targets": dict(SETTINGS["ssh_targets"], other=SETTINGS["ssh_targets"]["lab"])}
+        with patch.object(ssh, "CONFIG_DIR", self.root):
+            help_text = ssh.guidance(settings, self.root)
+            self.assertIn("工作台别名 lab 的", help_text)
+            self.assertIn("lab, other", help_text)
+            self.config.unlink()
+            self.assertNotIn("OPS_REQUEST", ssh.guidance(settings, self.root))
+
+    def test_manual_start_waits(self):
+        path = desk.profile("lab")[2]
+        with desk.lock(path.with_suffix(".owner")), patch.object(desk, "request", side_effect=[None, None, {"ready": True}]), \
+                patch.object(desk.sys, "platform", "darwin"), patch.object(desk.ssh_sessions, "worker_context", return_value=False), \
+                patch.object(desk.ssh_sessions, "open_terminal") as launch:
+            desk.ensure("lab", path, False)
+            launch.assert_not_called()
+
+    def test_noisy_metrics_preserve_connection(self):
+        docker = self.root / "docker"
+        docker.write_text("#!/bin/sh\necho private-warning >&2\necho abc\n")
+        docker.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"])
+        user = subprocess.check_output(["id", "-un"], text=True).strip()
+        item = dict(ITEM, identity=user + "@" + socket.gethostname())
+        with subprocess.Popen(["sh"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            for probe in ("status", "logs"):
+                result = desk.measure(proc, item, probe)
+                self.assertIn("格式异常", result["error"])
+                self.assertNotIn("private", str(result))
+            self.assertTrue(desk.measure(proc, item, "identity")["verified"])
+
+    def test_default_quota_fallback_and_pinned_owner(self):
+        from test_dev_agents import DevAgentsTest
+        fixture = DevAgentsTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.env.update(DEV_AGENTS_CONTROLLER_BACKEND="claude", DEV_AGENTS_STATE_DIR=str(self.root))
+        fixture.state = self.root
+        fixture.fake("claude", """
+            import json, sys
+            print(json.dumps({"type":"result","result":"You've hit your limit","is_error":True,"session_id":"orig"}))
+            sys.exit(1)
+        """)
+        with patch.object(desk, "CONFIG_DIR", fixture.config):
+            (fixture.config / "ops-desks.json").write_text(self.config.read_text())
+            config = fixture.config / "settings.json"
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), **SETTINGS)))
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(desk.profile("lab")[2]))
+                server.listen()
+                server.settimeout(12)
+                def respond():
+                    for probe in [b"ping", b"identity"] * 2:
+                        with server.accept()[0] as c:
+                            self.assertEqual(c.recv(128), probe)
+                            c.sendall(b'{"verified":true}')
+                with concurrent.futures.ThreadPoolExecutor(1) as pool:
+                    future = pool.submit(respond)
+                    args = ["--ops", "lab", "identity"]
+                    plan = fixture.prepare("ANALYSIS\n核实", *args)
+                    self.assertFalse(plan["owner_pinned"])
+                    self.assertEqual(plan["backend"], "agy")
+                    self.assertEqual(plan["quota_fallback"]["backend"], "claude")
+                    pinned = fixture.prepare("ANALYSIS\n核实", *args, "--owner", "agy")
+                    self.assertTrue(pinned["owner_pinned"])
+                    future.result()
