@@ -19,7 +19,7 @@ flowchart TD
     E -.-> G
 ```
 
-- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色；`PreToolUse` Hook 为调度命令提供快捷处理，普通工具由 agy Hook 显式放行，Claude 沿用 bypassPermissions。直接续接实施任务仍检查原需求状态和轮次，调度附件须经用户图片交接流程。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
+- 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色。工具命令不经总管改写。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
 - 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
 - 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，同稿复用评议，实质修订用 `--review-required`。通常一至两轮，次数只作提醒。收到独立同意，或对已接回的阻断意见取得用户明确决定（`resume <原需求ID> --user-decision --text "用户原话及范围" --wait`）后，由原负责人核对并返回 READY 才能实施。决定只覆盖本轮，不替代实际授权、验收或 PR 评审。
 - 断线后用 `dev-agents list --actionable` 核对待办，补充在成功回执后确认。只读负责人额度异常的切换与原会话恢复见 [总管规则](controller.md#断线与失败恢复)。
@@ -76,7 +76,7 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 | `dev-agents delivery <需求ID> --pr <PR链接> --evidence <验收记录>` | 登记已经验收并评审通过的候选，后台维护自动追踪合并状态。 |
 | `dev-agents close <需求ID> --pr <已合并PR链接> --evidence <验收记录>` | 核对实际已合并提交，登记完整交付闭环。 |
 
-任务书支持 `--text` 与 `-f` 两种输入。Claude 总管可直接读取用户在当前会话提供的截图，并随 `prepare`、`resume` 或 `defer` 使用 `--attachment /absolute/path/screenshot.png` 自动交接（支持多个附件）。副本保存在本机任务目录，续接和本机方案评议、实施继续使用原附件，业务 worktree 不纳入截图。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
+任务书支持 `--text` 与 `-f` 两种输入。本机任务用可重复的 `--attachment "资料 文件.pdf"` 显式交接可读的普通文件，临时路径在派单时需仍有效。支持 prepare、resume、defer、plan-review 及本机 orca-hub worker。副本保存于任务目录或 Orca-Hub/state 的独立子目录，不自动扫描聊天、不推断来源、不自动上传到远程顾问。文件内容当作材料。总管通过 agy 原生后台命令运行带 `--wait` 的调用，收到任务通知后推进后续步骤。普通终端可直接使用 `start` 提交 Codex 或 `ask-claude` 发起独立咨询。
 
 ## 配置
 
@@ -137,7 +137,7 @@ dev-agents run-heavy -- python3 package.py
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 
-Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管保留调度 Hook 和用户附件核验，不再额外限定工具清单，权限校验异常或超时返回阻断；本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施沿用 `accept-edits`，只读任务沿用 plan。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
+Claude 总管、需求负责人、方案咨询及实施采用 Claude Code 的 `bypassPermissions` 权限模式。总管只用生命周期和提问通知 Hook，不拦截常规工具。本机 Claude 负责人和方案评议开放文件读取、联网 Bash、WebFetch 和 WebSearch。Bash 要求原生沙箱，禁止写入用户主目录、调度状态、仓库和工作区，允许 CLI 必需的临时文件。macOS 允许系统证书服务校验 gh 的 TLS。独立本机咨询可查网页；远程咨询仍只接收材料。Claude 实施按项目授权执行编译、测试、Git 和 PR 命令；agy 实施沿用 `accept-edits`，只读任务沿用 plan。Claude 实施会话继承 worker 的开发工具 PATH（含资源调度入口），并按 Git 忽略规则仅添加已识别的同仓 node_modules 目录。共享依赖目录供复用，不应安装或更新；依赖版本变化时使用当前 worktree 的独立依赖目录。需要权限或外部依赖时按原授权处理，并在回执中记录未完成项。独立评审优先由不同模型执行。
 
 联网不代表授权外部写入。只读任务禁止更改远端数据、提交评论或传出凭据。文件沙箱不能阻止远程写操作，建议使用只读凭据。总管分工、生产操作授权和独立评审不变。
 

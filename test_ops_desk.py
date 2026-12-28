@@ -77,7 +77,7 @@ esac
 
     def test_orca_all_models_receive_only_evidence(self):
         hub = self.root / "Orca-Hub"
-        hub.mkdir()
+        (hub / "state").mkdir(parents=True)
         (hub / "delivery-policy.md").write_text("test")
         brief = self.root / "brief"
         brief.write_text("运维验收")
@@ -99,11 +99,13 @@ esac
                 future = pool.submit(respond)
                 for agent in ("codex", "claude", "antigravity"):
                     args = [desk.SOURCE / "orca-hub", "worker", "ops", agent, "核对", brief,
-                            "--worktree", "current", "--ops", "lab", "identity", "--model", "selected"]
+                            "--worktree", "current", "--ops", "lab", "identity", "--model", "selected", "--attachment", brief]
                     cmd, body = json.loads(subprocess.check_output(args, env=env, text=True))
                     self.assertEqual(cmd[cmd.index("--agent") + 1], agent)
                     self.assertEqual(cmd[cmd.index("--model") + 1], "selected")
                     self.assertIn("verified", body)
+                    copy = next(line for line in body.splitlines() if line.startswith(str(hub / "state")))
+                    self.assertEqual(Path(copy).read_bytes(), brief.read_bytes())
                     self.assertNotIn("example.invalid", body)
                     self.assertNotIn("ssh-login", body)
                 future.result()

@@ -1363,7 +1363,7 @@ time.sleep(0.7)
         settings = json.loads(argv[argv.index("--settings") + 1])
         self.assertEqual(settings["viewMode"], "default")
         self.assertIs(settings["verbose"], False)
-        self.assertTrue(settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"].endswith(" || exit 2"))
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "AskUserQuestion")
         self.assertEqual(launch.call_args.kwargs["env"]["DEV_AGENTS_CONTROLLER_BACKEND"], "claude")
 
     def test_controller_resume_and_background_keep_user_settings_and_hooks(self):
@@ -1379,7 +1379,7 @@ time.sleep(0.7)
             settings = json.loads(args[args.index("--settings")+1])
             self.assertNotIn("skipDangerousModePermissionPrompt", settings)
             self.assertTrue(settings["hooks"]["PreToolUse"])
-            self.assertTrue(settings["hooks"]["PermissionRequest"])
+            self.assertNotIn("PermissionRequest", settings["hooks"])
             if opts:
                 self.assertEqual(args[-len(opts):], opts)
         self.assertNotEqual(self.invoke("claude", "--resume", "--bg").returncode, 0)
@@ -1424,160 +1424,20 @@ time.sleep(0.7)
         self.assertEqual(result.returncode, 2)
         self.assertIn("阻止", result.stderr)
 
-    def test_claude_controller_hook_uses_shared_gate(self):
-        import claude_controller_hook as hook
-        def gate(name, args):
-            return hook.gate({"tool_name": name, "tool_input": args}).get("hookSpecificOutput", {})
-        self.assertEqual(gate("Bash", {"command":"dev-agents list", "run_in_background":True})["permissionDecision"], "allow")
-        for name, args in (("Bash", {"command":"ssh dev ls"}), ("Bash", {"command":"dev-agents list && ls"}), ("Edit", {}), ("Read", {"file_path":str(self.repo/"test.py")})):
-            self.assertEqual(gate(name, args), {})
-        self.assertIn("独立 Claude", hook.context())
-
-    def test_claude_controller_auto_approves_only_its_native_background_output(self):
-        import uuid
-        import claude_controller_hook as hook
-        from unittest.mock import patch
-
-        session = str(uuid.uuid4())
-        other = str(uuid.uuid4())
-        native = self.root / "claude-native"
-        current = native / "hub" / session / "tasks"
-        current.mkdir(parents=True)
-        task = current / "b123.output"
-        task.write_text("后台任务结果")
-        foreign = native / "hub" / other / "tasks" / "b456.output"
-        foreign.parent.mkdir(parents=True)
-        foreign.write_text("其他会话")
-        arbitrary = self.root / "arbitrary.output"
-        arbitrary.write_text("其他文件")
-        link = current / "linked.output"
-        link.symlink_to(arbitrary)
-        with patch.object(hook, "NATIVE_TASK_ROOT", native):
-            def event(path):
-                return {"tool_name": "Read", "tool_input": {"file_path": str(path)}, "session_id": session}
-            approved = hook.gate(event(task))["hookSpecificOutput"]
-            self.assertEqual(approved["permissionDecision"], "allow")
-            self.assertEqual(approved["updatedInput"]["file_path"], str(task))
-            self.assertEqual(hook.permission_request(event(task))["hookSpecificOutput"]["decision"]["behavior"], "allow")
-            for path in (foreign, arbitrary, link, current / "missing.output"):
-                self.assertEqual(hook.gate(event(path)), {})
-                self.assertEqual(hook.permission_request(event(path)), {})
-
-    def test_claude_controller_hands_off_only_human_images(self):
-        import uuid
-        import shlex
-        import claude_controller_hook as hook
-        from unittest.mock import patch
-
-        session = str(uuid.uuid4())
-        transcript = self.root / (session + ".jsonl")
-        image = self.root / "pasted image.png"
-        image.write_bytes(b"synthetic image")
-        foreign = self.root / "other.png"
-        foreign.write_bytes(b"unrelated")
-        def record(path, origin, session_id=session):
-            return {"type": "user", "sessionId": session_id, "origin": {"kind": origin},
-                    "message": {"role": "user", "content": str(path)}}
-        transcript.write_text("\n".join(map(json.dumps, [
-            record(image, "human"), record(foreign, "tool"), record(foreign, "human", str(uuid.uuid4()))
-        ])))
-        def event(name, args):
-            return {"tool_name": name, "tool_input": args, "session_id": session,
-                    "transcript_path": str(transcript)}
-        with patch.object(hook, "WORKSPACE", self.workspace):
-            result = hook.gate(event("Read", {"file_path": str(image)}))["hookSpecificOutput"]
-            self.assertEqual(result["permissionDecision"], "allow")
-            copied = pathlib.Path(result["updatedInput"]["file_path"])
-            self.assertEqual(copied.read_bytes(), image.read_bytes())
-            self.assertTrue(copied.is_relative_to(self.workspace))
-            self.assertEqual(hook.gate(event("Read", {"file_path": str(foreign)})), {})
-            action = shlex.join(["dev-agents", "prepare", "截图调查", "--text", str(image), "--wait"])
-            result = hook.gate(event("Bash", {"command": action}))["hookSpecificOutput"]
-            self.assertEqual(result["permissionDecision"], "allow")
-            self.assertEqual(shlex.split(result["updatedInput"]["command"])[-2:], ["--attachment", str(copied)])
-            bad = shlex.join(["dev-agents", "prepare", "截图调查", "--text", "调查", "--attachment", str(foreign)])
-            self.assertEqual(hook.gate(event("Bash", {"command": bad}))["hookSpecificOutput"]["permissionDecision"], "deny")
-            image.unlink()
-            self.assertEqual(hook.gate(event("Read", {"file_path": str(image)}))["hookSpecificOutput"]["permissionDecision"], "allow")
-
-    def test_claude_native_pasted_image_companion_is_forwarded(self):
-        import base64
-        import shlex
-        import uuid
-        import claude_controller_hook as hook
-        from unittest.mock import patch
-
-        session, parent, prompt_id = (str(uuid.uuid4()) for _ in range(3))
-        transcript = self.root / (session + ".jsonl")
-        image = self.root / "pasted-image.png"
-        image.write_bytes(b"native screenshot")
-        foreign = self.root / "other.png"
-        foreign.write_bytes(b"unrelated file")
-        human = {"type": "user", "sessionId": session, "uuid": parent, "promptId": prompt_id,
-                 "origin": {"kind": "human"}, "message": {"role": "user", "content": [
-                     {"type": "text", "text": "[Image #1] 排查告警"},
-                     {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                                  "data": base64.b64encode(image.read_bytes()).decode()}}
-                 ]}}
-        def companion(path, **changes):
-            return {"type": "user", "sessionId": session, "parentUuid": parent, "promptId": prompt_id,
-                    "isMeta": True, "turnCompanion": True, "rowSource": "local",
-                    "message": {"role": "user", "content": [{"type": "text", "text": f"[Image: source: {path}]"}]},
-                    **changes}
-        transcript.write_text("\n".join(map(json.dumps, [human, companion(image),
-            companion(foreign, promptId=str(uuid.uuid4())),
-            companion(foreign, parentUuid=str(uuid.uuid4())),
-            companion(foreign, rowSource="tool")])))
-        def event(command):
-            return {"tool_name": "Bash", "tool_input": {"command": command}, "session_id": session,
-                    "transcript_path": str(transcript)}
-        with patch.object(hook, "WORKSPACE", self.workspace):
-            command = shlex.join(["dev-agents", "prepare", "告警调查", "--text", "查日志",
-                                  "--attachment", str(image), "--wait"])
-            approved = hook.gate(event(command))["hookSpecificOutput"]
-            self.assertEqual(approved["permissionDecision"], "allow")
-            copied = pathlib.Path(shlex.split(approved["updatedInput"]["command"])[-1])
-            self.assertEqual(copied.read_bytes(), b"native screenshot")
-            self.assertTrue(copied.is_relative_to(self.workspace))
-            image.unlink()
-            repeated = hook.gate(event(command))["hookSpecificOutput"]
-            self.assertEqual(repeated["permissionDecision"], "allow")
-            self.assertEqual(shlex.split(repeated["updatedInput"]["command"])[-1], str(copied))
-            denied = hook.gate(event(command.replace(str(image), str(foreign))))["hookSpecificOutput"]
-            self.assertEqual(denied["permissionDecision"], "deny")
-            self.assertIn("附件无法核实", denied["permissionDecisionReason"])
-
-    def test_claude_native_multiple_images_survive_temp_file_removal(self):
-        import base64
-        import uuid
-        from attachments import stage_user_image
-
-        session, parent, first_meta, second_meta, prompt = (str(uuid.uuid4()) for _ in range(5))
-        transcript = self.root / (session + ".jsonl")
-        a, b, foreign = (self.root / filename for filename in ("a.png", "b.png", "foreign.png"))
-        a.write_bytes(b"first screenshot")
-        b.write_bytes(b"second screenshot")
-        foreign.write_bytes(b"foreign")
-        def native(image):
-            return {"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                                                   "data": base64.b64encode(image.read_bytes()).decode()}}
-        def companion(path, predecessor, record_id):
-            return {"type": "user", "sessionId": session, "uuid": record_id,
-                    "parentUuid": predecessor, "promptId": prompt, "isMeta": True,
-                    "turnCompanion": True, "rowSource": "local",
-                    "message": {"role": "user", "content": [
-                        {"type": "text", "text": f"[Image: source: {path}]"}]}}
-        human = {"type": "user", "sessionId": session, "uuid": parent, "promptId": prompt,
-                 "origin": {"kind": "human"}, "message": {"role": "user", "content": [native(a), native(b)]}}
-        transcript.write_text("\n".join(map(json.dumps, [human, companion(a, parent, first_meta),
-            companion(b, first_meta, second_meta), companion(foreign, second_meta, str(uuid.uuid4()))])))
-        payload = {"session_id": session, "transcript_path": str(transcript)}
-        for image in (a, b):
-            copied = pathlib.Path(stage_user_image(payload, str(image), self.workspace))
-            self.assertEqual(copied.read_bytes(), image.read_bytes())
-            image.unlink()
-            self.assertEqual(stage_user_image(payload, str(image), self.workspace), str(copied))
-        self.assertIsNone(stage_user_image(payload, str(foreign), self.workspace))
+    def test_native_controller_tools_and_local_documents(self):
+        document = self.root / "本机 文档.csv"
+        document.write_text("a,b")
+        self.env["DEV_AGENTS_CONTROLLER"] = "1"
+        for backend in ("claude", "agy"):
+            self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = backend
+            plan = self.prepare("ANALYSIS\n分析完成", "--owner", "agy", "--attachment", str(document))
+            self.assertEqual(pathlib.Path(plan["attachments"][0]).read_text(), "a,b")
+        for event in ("PreToolUse", "PermissionRequest"):
+            payload = {"hook_event_name": event, "tool_name": "Bash",
+                       "tool_input": {"command": "dev-agents prepare 任务 --attachment test.csv"}}
+            raw = subprocess.check_output([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
+                                          input=json.dumps(payload), env=self.env, text=True)
+            self.assertEqual(json.loads(raw), {})
 
     def test_attachment_continues_original_owner_and_pending_round(self):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "claude"
@@ -1606,19 +1466,6 @@ time.sleep(0.7)
         self.assertEqual(later["session_id"], plan["session_id"])
         self.assertEqual(later["worktree"], plan["worktree"])
         self.assertEqual({pathlib.Path(path).read_bytes() for path in later["attachments"]}, {b"first", b"second"})
-
-    def test_claude_permission_request_reuses_controller_allowlist(self):
-        import claude_controller_hook as hook
-        payload = {"tool_name": "Bash", "tool_input": {"command": "dev-agents wait 0123456789ab", "run_in_background": True}}
-        decision = hook.permission_request(payload).get("hookSpecificOutput", {}).get("decision", {})
-        self.assertEqual(decision["behavior"], "allow")
-        self.assertTrue(decision["updatedInput"]["run_in_background"])
-        self.assertTrue(decision["updatedInput"]["command"].endswith(" wait 0123456789ab"))
-        payload["tool_input"]["command"] = "dev-agents --help"
-        self.assertEqual(hook.permission_request(payload)["hookSpecificOutput"]["decision"]["behavior"], "allow")
-        for command in ("git diff", "dev-agents list && ls", "ssh dev ls"):
-            payload["tool_input"]["command"] = command
-            self.assertEqual(hook.permission_request(payload), {})
 
     def test_detached_controller_receives_one_durable_notification(self):
         self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = "agy"
@@ -1939,28 +1786,6 @@ time.sleep(0.7)
         self.assertEqual(restored["worktree"], plan["worktree"])
         self.assertIn("更新任务书", (pathlib.Path(plan["run_dir"]) / "round-3/request.md").read_text())
 
-    def test_metadata_both_hooks(self):
-        import controller_hook as shared
-        import claude_controller_hook as hook
-        from unittest.mock import patch
-        with patch.object(shared.shutil, "which", return_value="/usr/bin/gh"):
-            for command, allowed in (
-                ("gh pr view 14 -R owner/repo --json number,state,url", True),
-                ("gh issue view 7168 --repo owner/repo --json title", True),
-                ("gh run list -R owner/repo --limit 5", True),
-                ("gh pr checks 14 -R owner/repo", True),
-                ("gh pr merge 14 -R owner/repo", False),
-                ("gh pr view 14 -R owner/repo --json body", False),
-                ("gh run view 12 -R owner/repo --log", False),
-                ("gh issue view 1 -R owner/repo --json state && gh pr close 1", False),
-                ("gh pr view 14 -R example.com/owner/repo --json state", False),
-            ):
-                payload = {"tool_name": "Bash", "tool_input": {"command": command}}
-                decision = hook.permission_request(payload).get("hookSpecificOutput", {}).get("decision", {})
-                self.assertEqual(decision.get("behavior") == "allow", allowed, command)
-                gate = shared.gate({"toolCall":{"name":"run_command","args":{"CommandLine":command}}})
-                self.assertEqual(gate.get("decision") == "allow", allowed, command)
-
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")
         self.assertEqual(plan["handoff_status"], "NEEDS_REVIEW")
@@ -2098,26 +1923,6 @@ time.sleep(0.7)
         self.cli("resume", plan["id"], "--pending", "--wait")
         self.assertIn("implement", self.invoke(*args).stderr)
 
-    def test_controller_attachment_after_shell_expansion(self):
-        import hashlib
-        from attachments import check_staged_image
-        image = self.repo / "raw.png"
-        image.write_bytes(b"data")
-        self.env["DEV_AGENTS_CONTROLLER"] = "1"
-        for backend in ("claude", "agy"):
-            self.env["DEV_AGENTS_CONTROLLER_BACKEND"] = backend
-            result = self.invoke("prepare", "任务", "-f", str(self.task), "--repo", str(self.repo),
-                                 "--attachment=" + str(image))
-            self.assertIn("核验用户图片", result.stderr)
-        bucket = self.repo / ".dev-agents-attachments" / "session" / ("a" * 64)
-        bucket.mkdir(parents=True)
-        staged = bucket / (hashlib.sha256(b"data").hexdigest() + ".png")
-        staged.write_bytes(b"data")
-        check_staged_image(str(staged), self.repo)
-        staged.write_bytes(b"changed")
-        with self.assertRaises(ValueError):
-            check_staged_image(str(staged), self.repo)
-
     def test_controller_can_start_direct_tasks(self):
         self.env["DEV_AGENTS_CONTROLLER"] = "1"
         for flags in ((), ("--read-only",)):
@@ -2236,72 +2041,6 @@ time.sleep(0.7)
                 self.assertIn("直接创建或编辑", message)
                 if number == 0:
                     self.assertIn(plan["id"], message)
-        def gate(name, **args):
-            return controller_hook.gate({"toolCall": {"name": name, "args": args}})
-        for command in ("ssh dev 'ls'", "git diff", "codex exec test",
-                        "dev-agents start x", "dev-agents list && ls",
-                        "bash -c 'dev-agents list'"):
-            self.assertEqual(gate("run_command", CommandLine=command), {})
-        for name in ("Edit", "write_to_file", "replace_file_content", "browser_subagent", "grep_search"):
-            self.assertEqual(gate(name), {})
-        self.assertEqual(gate("view_file", AbsolutePath=str(self.repo / "test.py")), {})
-        safe = gate("run_command", CommandLine="dev-agents prepare '新需求' --text '$(id); 文本'")
-        self.assertEqual(safe["decision"], "allow")
-        import shlex
-        self.assertEqual(shlex.split(safe["overwrite"]["CommandLine"])[-1], "$(id); 文本")
-        self.assertEqual(gate("command_status")["decision"], "allow")
-        self.assertEqual(gate("run_command", CommandLine="dev-agents notifications --unread")["decision"], "allow")
-
-    def test_controller_hook_opens_existing_files_and_github_prs(self):
-        import controller_hook
-        import shlex
-        from unittest.mock import patch
-
-        folder = self.root / "开发任务"
-        folder.mkdir()
-        report = folder / "验收 报告.md"
-        report.write_text("验收结果")
-        task = folder / "task.md"
-        task.write_text("任务书")
-        workspace = folder / "unsafe.code-workspace"
-        workspace.write_text("{}")
-        code = "/test/bin/code"
-        opener = "/test/bin/open"
-        pr = "https://github.com/example/repo/pull/123/files?diff=split#review"
-
-        def gate(command):
-            return controller_hook.gate({"toolCall": {"name": "run_command", "args": {
-                "CommandLine": command, "Cwd": str(folder),
-            }}})
-
-        with patch.object(controller_hook, "editor_binary", return_value=code), \
-                patch.object(controller_hook, "browser_opener", return_value=opener):
-            allowed = {
-                'code "验收 报告.md"': [code, str(report)],
-                'code -r "验收 报告.md" task.md': [code, "-r", str(report), str(task)],
-                f'code {shlex.quote(str(task))}': [code, str(task)],
-                'open -a "Visual Studio Code" task.md': [code, str(task)],
-                f'open {shlex.quote(pr)}': [opener, pr],
-            }
-            for command, expected in allowed.items():
-                with self.subTest(command=command):
-                    result = gate(command)
-                    self.assertEqual(result["decision"], "allow")
-                    self.assertEqual(shlex.split(result["overwrite"]["CommandLine"]), expected)
-            for command in (
-                "code missing.md", "code .", "code unsafe.code-workspace",
-                "code --install-extension example.extension", "code --command foo",
-                "code vscode://example/command", "code task.md && ssh dev",
-                "open -a Terminal task.md", "open file:///tmp/example",
-                "open https://example.com/a/b/pull/123",
-                "open https://github.com.example.com/a/b/pull/123",
-                "open https://github.com/a/../pull/123",
-                "open https://github.com/a/b/issues/123",
-                "open https://github.com/a/b/pull/123;ls",
-                f"open {pr} task.md",
-            ):
-                with self.subTest(command=command):
-                    self.assertEqual(gate(command), {})
 
     def test_controller_notifications_keep_unread_messages_and_deduplicate_hooks(self):
         import controller_notifications as notifications

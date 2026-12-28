@@ -29,7 +29,7 @@ from resource_gate import (
 import storage_lifecycle as storage
 import ssh_sessions
 import ops_desk
-from attachments import check_staged_image, store_images
+from attachments import store_files
 
 SCRIPT = Path(__file__).resolve()
 BIN = DISPATCHER
@@ -199,7 +199,7 @@ def append_pending(args):
     with pending_lock(job):
         notes = pending_notes(job)
         notes.append({"text": input_text(args), "at": timestamp(),
-                      "attachments": store_images(job / "attachments", args.attachment)})
+                      "attachments": store_files(job / "attachments", args.attachment)})
         write_state(job / "pending.json", notes)
     show({"id": args.id, "pending": len(notes)})
 
@@ -321,7 +321,7 @@ def enqueue(state, text, attachments=()):
     job = Path(state["run_dir"])
     job.mkdir(parents=True, exist_ok="prepared_from" in state)
     if attachments:
-        state["attachments"] = store_images(job / "attachments", attachments)
+        state["attachments"] = store_files(job / "attachments", attachments)
     (job / "task.md").write_text(text, encoding="utf-8")
     with (job / "lease").open("a") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX)
@@ -447,7 +447,7 @@ def start(args):
         claude_command(args.host)
         state["host"] = args.host
     if backend == "claude" and args.command != "prepare" and args.attachment:
-        raise ValueError("请使用 prepare 将图片交给本机 Claude 需求负责人")
+        raise ValueError("请使用 prepare 将文件交给本机 Claude 需求负责人")
     if ops:
         state["ops"] = ops
         text += "\n\n" + ops_desk.evidence(*ops, launch=True)
@@ -737,7 +737,7 @@ def resume_job(job, text, timeout, *, intent=None, prepared_round=None, owner_se
                         linked_worktree = None
         if state["status"] in ACTIVE:
             update(job, state, status="interrupted", error="后台进程已退出，可检查已有日志与工作区")
-        images = store_images(job / "attachments", attachments)
+        images = store_files(job / "attachments", attachments)
         write_state(round_directory(job, state) / "outcome.json", state)
         if owner:
             state["owner_pinned"] = True
@@ -1273,7 +1273,7 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         prompt = ("你是独立的只读分析 Agent。按目标项目规则收集证据，交回结论、依据和未验证项。"
                   "项目和配置的写入、派活及交付由总控安排。若工具受限，说明缺少的证据。\n\n" + prompt)
     if state.get("attachments"):
-        prompt += ("\n\n## 用户提供的图片附件\n请直接读取以下已交接的本机图片副本，使用此路径代替原临时路径。\n"
+        prompt += ("\n\n## 本机任务附件\n请直接读取以下已交接的本机文件副本，使用此路径代替原临时路径。\n"
                    + "\n".join(state["attachments"]))
     if state.get("prepared_from"):
         prompt += ("\n长任务请在每个阶段及启动耗时操作前简报已完成项、验证依据、待办和后台任务。"
@@ -1695,9 +1695,7 @@ def launch_claude(resume=None, background=False):
     command = shlex.join([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))])
     handler = {"type": "command", "command": command, "timeout": 10}
     hooks = {event: [{"hooks": [handler]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}
-    guard = {**handler, "command": command + " || exit 2"}
-    hooks["PreToolUse"] = [{"matcher": "*", "hooks": [guard]}]
-    hooks["PermissionRequest"] = [{"matcher": "*", "hooks": [guard]}]
+    hooks["PreToolUse"] = [{"matcher": "AskUserQuestion", "hooks": [handler]}]
     environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="claude",
                        CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
     bind_controller_terminal(environment)
@@ -1738,7 +1736,7 @@ def positive_integer(value):
 
 def add_task_input(parser, *, pending=False):
     parser.allow_abbrev = False
-    parser.add_argument("--attachment", action="append", default=[], metavar="PATH", help="交接本机用户图片（可重复）")
+    parser.add_argument("--attachment", action="append", default=[], metavar="PATH", help="交接本机文件（可重复）")
     group = parser.add_mutually_exclusive_group(required=not pending)
     group.add_argument("-f", "--file", help="Markdown 任务书")
     group.add_argument("--text", help="直接传入用户原话或交接材料")
@@ -2181,11 +2179,6 @@ def main():
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
     args = parser.parse_args()
-    # 在参数展开后核验交接副本，覆盖组合命令和变量传参。
-    if os.getenv("DEV_AGENTS_CONTROLLER"):
-        for image in getattr(args, "attachment", None) or []:
-            check_staged_image(image, WORKSPACE)
-
     if args.command in ("ops-open", "ops-status", "ops-query"):
         return ops_desk.cli(args)
     if args.command == "ssh-targets":
