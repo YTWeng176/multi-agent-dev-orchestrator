@@ -1731,6 +1731,23 @@ time.sleep(0.7)
                         ("--review-for", impl["id"], "--repo", str(self.repo))):
             self.assertNotEqual(self.invoke(*args, *invalid).returncode, 0)
 
+    def test_recover_pending_review_after_informal_handoff(self):
+        plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
+        self.fake_plan_reviewer("CHANGES_REQUIRED\n阶段二待定")
+        review = json.loads(self.cli("plan-review", plan["id"], "--text", "测试任务", "--wait"))
+        owner = self.bins / "agy"
+        original = owner.read_text()
+        owner.write_text(original.replace("READY\\n补充后的任务书", "进度\\nNEEDS_REVIEW\\n待确认"))
+        result = self.resume(plan["id"], "补充要求：核实", "--consultation", review["id"], "--wait")
+        self.assertEqual(result["handoff_status"], "UNCLASSIFIED")
+        self.assertEqual(result["consultation_id"], review["id"])
+        self.assertEqual(result["review_count"], 1)
+        owner.write_text(original)
+        result = self.resume(plan["id"], "补充要求：正式回执", "--wait")
+        self.assertEqual(result["handoff_status"], "NEEDS_REVIEW")
+        decided = self.resume(plan["id"], "补充要求：仅授权阶段一", "--user-decision", "--wait")
+        self.assertEqual(decided["decision_round"], decided["round"])
+
     def test_user_decision_resumes_reviewed_scope_only(self):
         plan = self.prepare("NEEDS_REVIEW\n分阶段方案")
         cmd = ("resume", plan["id"], "--user-decision", "--text", "补充要求：仅授权阶段一", "--wait")
@@ -2104,7 +2121,7 @@ time.sleep(0.7)
             notifications.initialize(payload)
             append(2, "第一条新消息")
             notifications.collect(payload)
-            notifications.collect(payload)  # Stop 和 PostInvocation 可能读取同一回应。
+            notifications.collect(payload)  # 重复 Stop 不重发。
             append(3, "内部工具数据", "TOOL")
             append(4, "第二条新消息")
             notifications.collect(payload)
@@ -2418,7 +2435,7 @@ time.sleep(0.7)
         merged = json.loads(hooks.read_text())
         self.assertTrue(merged["existing"]["enabled"])
         self.assertIn("PreToolUse", merged["dev-agents-controller"])
-        self.assertIn("PostInvocation", merged["dev-agents-controller"])
+        self.assertNotIn("PostInvocation", merged["dev-agents-controller"])
         self.assertIn("Stop", merged["dev-agents-controller"])
         subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
 

@@ -162,6 +162,8 @@ def run(settings, root, action, alias, command, keychain=False, *, orca_coordina
         return path.is_socket() and subprocess.call(
             [*base, "-O", "check", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
+    if action == "ssh-status":
+        return active()
     if action == "ssh-ready":
         status = wait_for_login(path, alias, active, worker)
         print(f"{alias} SSH 主连接已就绪", file=sys.stderr)
