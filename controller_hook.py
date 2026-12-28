@@ -129,7 +129,7 @@ def main():
     try:
         if event == "PreInvocation":
             controller_notifications.initialize(payload)
-            if payload.get("invocationNum") == 0:
+            if first_invocation(payload):
                 storage_lifecycle.scheduled_maintenance()
         elif event == "Stop":
             controller_notifications.collect(payload)

@@ -2146,7 +2146,7 @@ time.sleep(0.7)
         from unittest.mock import patch
         import io
         for module, events in [
-            (controller_hook, [{"hookEventName":"PreInvocation", "invocationNum":n} for n in (0, 1, 2)]),
+            (controller_hook, [{"hookEventName":"PreInvocation", "invocationNum":n, "initialNumSteps":k} for n,k in ((0,1), (1,1), (0,4))]),
             (claude_controller_hook, [{"hook_event_name":event} for event in ("SessionStart", "UserPromptSubmit")]),
         ]:
             with patch.object(module.storage_lifecycle, "scheduled_maintenance") as launch, patch.object(
