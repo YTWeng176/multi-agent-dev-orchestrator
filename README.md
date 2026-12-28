@@ -185,3 +185,23 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 dev-agents 新开发需求以 delivery_policy=1 标识，使用相同的 delivery-policy.md。旧需求继续沿用旧交付流程，勿补发历史评论。只读审查仍只提交草稿，正式评审负责人在已有授权内发布并回读，总管只核对回执。
 
 开发任务需要正式评审时，实施方使用 `dev-agents start 中文评审任务名 --review-for 实施任务ID --base 已核实的PR提交SHA -f 评审简报路径 --wait`。传入 implement 返回的 ID。新会话从实施记录复制原仓库和当前审查器偏好，续接时保留本轮选择。普通 start 不继承，项目专用路由和只读边界仍适用。该参数本身不授予发布权限。
+
+## 常驻 SSH 工作台和按需运维分析
+
+工作台由本机用户在单独的系统终端持有。它为已授权的运维分析保留一条独立的目标机交互通道，不接管旧任务、克隆堡垒机会话或启动保活命令。空闲时没有模型调用。每次按请求采集固定指标，原始终端、凭据和日志不交给模型。同一 macOS 用户的两个总管共用工作台；不是多用户权限隔离。请只使用已获授权的只读账号。
+
+先按上节登记 SSH 别名和可信主机密钥，在配置目录（默认 ~/.local/share/dev-agents）新建本机 ops-desks.json。键与 ssh_targets 的别名相同。identity 是进入目标后 id -un 和 hostname 的实际结果。project 和 service 是该机 Docker Compose 标签，不是容器 ID。
+
+```json
+{"office":{"identity":"reader@app01","project":"reports","service":"api"}}
+```
+
+- 查看登记和监听状态用 `dev-agents ops-status office`，不访问远端。首次使用下方派发入口时 macOS 自动打开系统终端。也可在 Orca 外的独立系统终端运行 `dev-agents ops-open office`。认证后在堡垒机菜单选中目标，看到目标 shell 后按 **Ctrl+]**。直接登录的主机也须按此键确认。交接前别粘贴命令或口令到任务中。交接后保留窗口，Ctrl+C 停止本工作台，不影响其他 SSH 连接。旧命令 ssh-login 也只在 Orca 外的系统终端使用；普通 SSH 的 Orca 总管检查入口是 ./orca-hub ssh-ready。
+- 在已授权范围内，`dev-agents ops-query office identity` 核对目标；status 返回唯一匹配的容器状态、健康状态及重启数；logs 返回最近 15 分钟至多 200 行日志的非空行、错误、超时、AGENT_INCOMPLETE 命中行数，各类可重叠。均在目标端执行固定只读查询，要求 POSIX shell 和相应工具。多副本或无匹配不猜选。禁止传入任意远端命令。未覆盖的问题回报范围，不自行扩权。
+- 选择模型在每次派单时完成。dev-agents 优先 --owner，其次 settings.json 的 ops_owner，再沿用总管后端，独立调用默认 agy。可选 claude、codex、agy。Orca 使用 worker ops 后面的 agent，按需加 --model。既有 Worker 的补测先 ops-query，再沿原任务续接。不同请求串行采集，分析可并行。断开、取消、目标不符或结果不明时不重放；首次等待上限 5 分钟，超时请关闭未使用的窗口。下一次明确授权的派发可重新建立。
+- 仓库路径、任务名、别名和探针改成实际值。以下两个入口使用同一工作台，Orca 命令在已有本地 Run 的总管中执行。
+
+```sh
+dev-agents prepare "核对服务" --repo "$PWD" --ops office status --owner claude --text "核对服务健康状态" --wait
+./orca-hub worker ops antigravity "分析日志" brief.md --worktree current --ops office logs
+```

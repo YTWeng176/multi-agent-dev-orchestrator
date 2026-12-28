@@ -28,6 +28,7 @@ from resource_gate import (
 )
 import storage_lifecycle as storage
 import ssh_sessions
+import ops_desk
 from attachments import check_staged_image, store_images
 
 SCRIPT = Path(__file__).resolve()
@@ -205,6 +206,8 @@ def append_pending(args):
 
 def resume_with_pending(args):
     job = job_directory(args.id)
+    if read_state(job).get("ops") and (args.ssh_ready is not None or args.intent == "implementation"):
+        raise ValueError("运维角色仅作只读分析，不在此会话变更授权或另建 SSH")
     if args.ssh_ready is not None:
         previous = read_state(job)
         previous_notes = pending_notes(job)
@@ -385,6 +388,15 @@ def matches_issue(state, repo, number):
 
 def start(args):
     text = input_text(args)
+    ops = getattr(args, "ops", None)
+    if ops:
+        if args.ssh_ready is not None or args.issue is not None or args.review_required:
+            raise ValueError("运维只读派单不可与 --ssh-ready、Issue 或方案评议混用")
+        args.analysis_only = True
+        if not args.owner:
+            args.owner = SETTINGS.get("ops_owner") or os.getenv("DEV_AGENTS_CONTROLLER_BACKEND") or "agy"
+        if args.owner not in IMPLEMENTERS:
+            raise ValueError("ops_owner 应为 codex、claude 或 agy")
     if getattr(args, "ssh_ready", None) is not None:
         ssh_sessions.run(SETTINGS, ROOT, "ssh-ready", args.ssh_ready, [])
     backend, _ = START_COMMANDS[args.command]
@@ -435,6 +447,9 @@ def start(args):
         state["host"] = args.host
     if backend == "claude" and args.command != "prepare" and args.attachment:
         raise ValueError("请使用 prepare 将图片交给本机 Claude 需求负责人")
+    if ops:
+        state["ops"] = ops
+        text += "\n\n" + ops_desk.evidence(*ops, launch=True)
     return enqueue(state, text, args.attachment)
 
 
@@ -1199,7 +1214,7 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         )
     shell_capable = state["backend"] != "claude" or not state.get("read_only", True) or (
         "--tools" in argv and "Bash" in argv[argv.index("--tools") + 1].split(","))
-    if (shell_capable and state.get("host", "local") == "local" and worktree
+    if (not state.get("ops") and shell_capable and state.get("host", "local") == "local" and worktree
             and (state.get("read_only") or state.get("prepared_from"))):
         logins = ssh_sessions.optional(ssh_sessions.login_commands, SETTINGS)
         prompt = (f"普通非敏感 TTY 菜单可用 {shlex.quote(str(SCRIPT))} tty 命令 参数，输出会记录。"
@@ -1209,7 +1224,9 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         if logins:
             prompt = (f"已登记本人终端登录入口：{', '.join(logins)}。需要时提示用户运行 "
                       "~/.local/bin/dev-agents auth-login <别名>，登录后续接原任务。\n" + prompt)
-    if shell_capable and state.get("host", "local") == "local" and worktree:
+    if state.get("ops"):
+        prompt = ops_desk.ROLE + "\n" + prompt
+    elif shell_capable and state.get("host", "local") == "local" and worktree:
         ssh_help = ssh_sessions.guidance(SETTINGS, ROOT)
         if ssh_help:
             if state.get("ssh_ready"):
@@ -2074,6 +2091,7 @@ def main():
             item.add_argument("--review-for", metavar="实施任务ID", help="正式评审沿用实施任务的仓库和审查器偏好")
             item.add_argument("--read-only", action="store_true", help="只读 Codex 任务")
         if name == "prepare":
+            item.add_argument("--ops", nargs=2, metavar=("别名", "指标"), help="运维只读分析 identity/status/logs")
             item.add_argument("--issue", type=positive_integer, help="目标仓库的 GitHub Issue 编号，自动交接正文")
             item.add_argument("--owner", choices=IMPLEMENTERS, help="独立需求负责人的入口")
             item.add_argument("--analysis-only", action="store_true", help="这轮只授权分析")
@@ -2138,6 +2156,7 @@ def main():
             ssh_parser.add_argument("--keychain", action="store_true", help="允许 macOS SSH 使用钥匙串管理私钥口令")
         if name == "ssh":
             ssh_parser.add_argument("remote", nargs=argparse.REMAINDER)
+    ops_desk.add_commands(sub)
     sub.add_parser("ssh-targets", help="仅列出本机登记的 SSH 别名")
     sub.add_parser("doctor", help="检查本机 CLI 与保存位置")
     sub.add_parser("rules", help="读取当前总管角色和验收规则")
@@ -2166,6 +2185,8 @@ def main():
         for image in getattr(args, "attachment", None) or []:
             check_staged_image(image, WORKSPACE)
 
+    if args.command in ("ops-open", "ops-status", "ops-query"):
+        return ops_desk.cli(args)
     if args.command == "ssh-targets":
         show(sorted(ssh_sessions.targets(SETTINGS, ROOT)))
         return 0

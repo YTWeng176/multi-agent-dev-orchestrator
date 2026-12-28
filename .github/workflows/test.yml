@@ -16,4 +16,4 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m unittest -q test_dev_agents
+      - run: python -m unittest -q test_dev_agents test_ssh_sessions test_ops_desk

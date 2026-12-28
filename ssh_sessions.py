@@ -34,6 +34,16 @@ def targets(settings, root):
     return result
 
 
+def open_terminal(script):
+    # LaunchServices 冷启动会继承调用者环境。不要把调度器身份或任务环境带入用户终端。
+    launch_env = {key: os.environ[key] for key in
+                  ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")
+                  if key in os.environ}
+    launch_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+    subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
+                   env=launch_env, timeout=10, check=True)
+
+
 def worker_context(orca_coordinator=False):
     # Orca 的终端和结构化会话没有统一的 Worker 标记。仅由 orca-hub 显式发起总管预检。
     return bool(os.getenv("DEV_AGENTS_WORKER") or (not orca_coordinator and any(
@@ -85,13 +95,7 @@ def wait_for_login(path, alias, active, worker):
             script.chmod(0o700)
             print(f"等待 {alias} 的独立终端认证，最多 5 分钟，成功后自动继续", file=sys.stderr, flush=True)
             try:
-                # LaunchServices 冷启动会继承调用者环境。不要把调度器身份或任务环境带入用户终端。
-                launch_env = {key: os.environ[key] for key in
-                              ("HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "__CF_USER_TEXT_ENCODING")
-                              if key in os.environ}
-                launch_env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
-                subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
-                               env=launch_env, timeout=10, check=True)
+                open_terminal(script)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError(f"无法打开独立终端，{manual}") from exc
             while time.monotonic() < deadline:
@@ -108,7 +112,9 @@ def guidance(settings, root):
     if not aliases:
         return ""
     cli = shlex.quote(str(Path(__file__).resolve().with_name("dev-agents")))
-    return (f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
+    return ("已登记常驻工作台的状态、日志统计和身份查询优先回报 OPS_REQUEST 别名 指标，"
+            "由总管安排运维角色，不从业务 Worker 另开 SSH 或自动重试。其他 SSH 任务按下列规则。"
+            f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
             f"实际执行 {cli} ssh <别名> [只读远端命令]，菜单模式不带命令。"
             "核对脱敏结果，不只交命令。无主连接时向总管报告 SSH_WAIT <别名> 和未完成步骤，"
             "不自行认证或重放结果不明的操作，不索取或输出凭据。")
