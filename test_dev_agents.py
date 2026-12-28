@@ -1788,11 +1788,22 @@ time.sleep(0.7)
         self.assertEqual(updated["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
+    def test_controller_can_dispatch_plain_text_but_not_blocked_plans(self):
+        plan = self.prepare("按已确认的范围修改")
+        impl = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual((pathlib.Path(impl["run_dir"]) / "task.md").read_text(), "按已确认的范围修改")
+        for answer in ("ANALYSIS\n只作说明", "进度\nNEEDS_INPUT\n待确认", "进度\nNEEDS_REVIEW\n待评议"):
+            with self.subTest(answer=answer):
+                blocked = self.prepare(answer)
+                self.assertNotEqual(self.invoke("implement", blocked["id"]).returncode, 0)
+
     def test_unclassified_owner_and_invalid_empty_receipt(self):
-        plan = self.prepare("进度\nREADY\n缺少正式回执")
+        answer = "复核完成，交任务书。\n\nREADY\n\n发布评审评论"
+        plan = self.prepare(answer)
         self.assertEqual(plan["handoff_status"], "UNCLASSIFIED")
         self.assertNotIn("recovery", plan)
-        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        impl = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual((pathlib.Path(impl["run_dir"]) / "task.md").read_text(), answer)
         self.cli("defer", plan["id"], "--text", "补充要求：补充第一批")
         original = (self.bins / "agy").read_text()
         self.fake("agy", """

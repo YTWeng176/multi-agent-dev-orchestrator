@@ -567,23 +567,26 @@ def ready_plan(plan_job):
         plan = read_state(plan_job)
         if plan.get("purpose") != "requirement" or plan["status"] != "done":
             raise ValueError("需要已完成的 prepare 需求任务")
-        if plan.get("handoff_status") == "UNCLASSIFIED":
-            raise ValueError("自由文本回执仅供核对，需要明确的 READY 任务书")
         if plan.get("analysis_only"):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
             raise ValueError(f"原需求有待处理补充，请先执行 resume {plan_job.name} --pending --wait 续接负责人")
-        if plan.get("handoff_status") == "NEEDS_INPUT":
-            raise ValueError("NEEDS_INPUT：尚有待解决的具体阻断，请查看原负责人回执")
+        handoff = plan.get("handoff_status")
+        if handoff in {"ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"}:
+            raise ValueError(f"{handoff}：请先处理原负责人回执")
         if review_pending(plan):
             raise ValueError("方案尚未完成交叉讨论，当前需要 NEEDS_REVIEW")
         owner_session = plan.get("session_id")
         if not isinstance(owner_session, str) or not owner_session.strip():
             raise ValueError("需求缺少可续接的负责人会话 ID")
         result_path = round_directory(plan_job, plan) / "result.md"
-        decision, _, brief = task_text(result_path).partition("\n")
-        if decision.strip() != "READY" or not brief.strip():
-            raise ValueError(f"需求任务书尚不可实施，状态为 {decision.strip()[:80]!r}，请查看结果")
+        brief = task_text(result_path)
+        if handoff == "READY":
+            brief = brief.partition("\n")[2]
+            if not brief.strip():
+                raise ValueError("任务书为空")
+        elif any(line.strip() in {"NEEDS_INPUT", "NEEDS_REVIEW", "ANALYSIS"} for line in brief.splitlines()):
+            raise ValueError("回执含待处理状态，请先核对原负责人回执")
         yield plan, owner_session, result_path, brief
 
 
@@ -1256,7 +1259,7 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         prompt = (
             "你是这个需求的独立负责人，在只读模式下查证、定范围、写验收条件。"
             "延续本会话里该需求的已确认背景。项目和环境操作沿用目标仓库授权。"
-            "第一行必须恰好是以下状态之一，下一行起写正文，直接输出，省略代码围栏。"
+            "按以下状态交接，状态独占首行。实施任务书可直接写正文。"
             "\nREADY：依据、范围和验收条件齐全，用户已授权实施。正文直接写给实施 Agent，"
             "包含目标、证据、改动边界、验收和交付要求。你的只读工作区仅为调查现场，实施方另有独立工作区，勿把你的本机工作区路径写作实施目标。续接时写本次增量，注明应保留的已确认行为。"
             "\nANALYSIS：用户只要求调查或只要方案。正文写结论、证据和未验证项。"
@@ -1461,7 +1464,7 @@ def collect_result(job, state, outcome):
         decision, _, body = answer.partition("\n")
         decision = decision.strip()
         if decision not in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"} and outcome.get("session_id"):
-            # 自由文本只能交回总管判断。不能推断为可实施，也不确认消费排队补充。
+            # 自由文本交总管判断，不自动消费排队补充。
             outcome.update(handoff_status="UNCLASSIFIED")
             if any(line.strip() == "NEEDS_REVIEW" for line in body.splitlines()):
                 outcome.update(review_required=True)

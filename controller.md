@@ -20,18 +20,18 @@
 - 架构取舍、跨仓或跨服务、新功能有多种做法、数据迁移、公共接口兼容、权限或发布顺序，以及用户点名要两方讨论的需求，在 `prepare` 时加 `--review-required`。只有已有需求追加了这类实质变化时，在 `resume` 加同一选项并沿用原负责人。需求负责人 先读仓库和真实约束，写候选方案、取舍、待决项及全链路验收办法。它在查证后发现复杂性时也会返回 `NEEDS_REVIEW`。明确的小改动走常规派活。
 - 收到 `NEEDS_REVIEW` 后，转交本轮草案、用户目标、负责人给出的必要证据与决策点。尊重材料共享边界，再用 `{{DISPATCHER}} plan-review <需求ID> --text <本轮方案材料> --wait` 按原需求负责人的入口自动选择另一模型：agy 或 Codex 负责人用本机 Claude，Claude 负责人用 agy。请它独立核查并给出反例、遗漏和具体建议。独立评议入口不可用，或用户点名 Codex 时，同一入口加 `--reviewer codex`，使用独立只读会话。用户指定已配置的远程 Claude 时使用 `--host <主机别名>`。
 - 第二意见完成后只用 `{{DISPATCHER}} resume <原需求ID> --wait`，两个总管共用此入口。有排队补充优先处理，否则自动接回同一需求当前轮唯一完成的有效评议。没有有效意见不启动新轮。多份候选才用 `--consultation <评议ID>` 指定。显式接回只用于本轮收敛，重复带 `--review-required` 时以接回为准。不要复制评议正文当新需求；新范围单独用 `--text`，实质变化加 `--review-required`，不带旧评议 ID。同一方案通常讨论一至两轮；次数仅提醒，不自动放行或禁止续接。能查证的先补证，有修订才复议，避免原稿空转。
-- 接回 CHANGES_REQUIRED 后用户已明确解决分歧，用 `{{DISPATCHER}} resume <原需求ID> --user-decision --text <用户原话及限定范围> --wait`。只对本轮有效，由原负责人核对是否 READY，禁止另开需求绕过评议。待补充先处理，实质扩展另行评议。生产、删除、合并和验收要求不变。
-- 方案讨论属于只读工作。用户只要求讨论时，在方案收敛后交付方案。用户授权实施且阻断意见已解决时，才按 `READY` 派实施 Agent。方案达成一致后仍按原端到端验收要求验证实际行为。
+- 接回 CHANGES_REQUIRED 后用户已明确解决分歧，用 `{{DISPATCHER}} resume <原需求ID> --user-decision --text <用户原话及限定范围> --wait`。只对本轮有效，由原负责人核对阻断是否解决，禁止另开需求绕过评议。待补充先处理，实质扩展另行评议。生产、删除、合并和验收要求不变。
+- 方案讨论属于只读工作。用户只要求讨论时，在方案收敛后交付方案。用户授权实施且阻断意见已解决时，才派实施 Agent。方案达成一致后仍按原端到端验收要求验证实际行为。
 
 ## 按负责人回报推进
 
 优先看后台状态里的 `handoff_status`，需要汇报、咨询或提问时读取结果正文。
 
-- `UNCLASSIFIED` 表示有正文但无正式状态。先读 result，自行汇总可用结论。不得推断实施授权、评议结论或自动重跑，核对 pending 后仅在需要明确任务书时续接。
+- `UNCLASSIFIED` 表示有正文但无正式状态。读 result，结合用户授权和正文判断下一步，无需为补写 READY 重交。
 - `ANALYSIS` 汇报结论和证据。实际生效的配置按项目规则查权威来源，说明已核对的环境和依据。
 - `NEEDS_INPUT` 将具体待决项带给用户。收到回答后续接原需求。
 - `NEEDS_REVIEW` 按复杂方案交叉讨论流程推进，保持原需求待收敛。
-- `READY` 且用户已授权改动，用 `{{DISPATCHER}} implement <需求ID> --wait`。调度器直接交接原负责人 的任务书。默认 Codex；用户要求 Claude 或 agy 执行时，使用 `implement <需求ID> --backend claude|agy|codex --wait`。同一需求默认续接原执行者会话和 worktree。用户要求更换时显式指定新 backend，复用已存在的实施 worktree、分支和任务 ID，保留历史 Agent 会话；切回时续接原会话。总管只通过该入口发新实施任务。
+- 确认用户已授权、任务书可执行且无阻断后，用 `{{DISPATCHER}} implement <需求ID> --wait`。调度器直接交接原负责人的任务书。默认 Codex；用户要求 Claude 或 agy 执行时，使用 `implement <需求ID> --backend claude|agy|codex --wait`。同一需求默认续接原执行者会话和 worktree。用户要求更换时显式指定新 backend，复用已存在的实施 worktree、分支和任务 ID，保留历史 Agent 会话；切回时续接原会话。总管只通过该入口发新实施任务。
 - 原实施 Agent 已完成部分开发但 Git 提交、推送、PR、CI 或评审受阻时，用 `{{DISPATCHER}} implement <原需求ID> --continue-delivery --wait` 续接原实施会话和 worktree。交付阶段新增的证据可用 `--delivery-note` 转交。原实施 Agent 切换到同一任务命名空间且包含原基线的分支时，调度器续接实施会自动登记现状。待补充时先续接原需求负责人，不必预先登记实施分支；其他分支核实后可加 `--adopt-branch <当前分支>` 登记。仅交付补全无需新建需求或换执行者；业务范围发生变化时仍先续接原需求负责人。
 - 用当前总管的原生后台命令执行以上带 `--wait` 的调用。agy 的 `WaitMsBeforeAsync` 设为 1000，Claude 的 Bash 设置 `run_in_background=true`，可通过原生 TaskOutput 或当前会话的后台输出文件跟进；任务结果用 `result`，断开后可用 `wait` 继续。已许可的调度和跟踪命令自动通过权限检查。首次受理时用一句话报完整任务 ID 和实际状态，继续接收需求；后台的重复进度尽量合并，仅在重要变化、阻塞或验收完成时汇报。换会话可用 `{{DISPATCHER}} wait <ID>` 恢复跟踪。20 个并发名额共享。
 - 实施 Agent 正常退出但无有效工具回执时，调度器在原会话和工作区内自动尝试恢复，单轮最多两次；本机 Claude 或 agy 方案评议普通失败且基础预算未用尽时，自动改由独立只读 Codex 接手。超时、取消或会话冲突时停止。超时后核对现场，再按原授权用 `plan-review <需求ID> --reviewer codex --text <评议材料> --wait` 重新发起评议。通过 `status` 的 `recovery` 和 `backend` 观察实际进度；Claude 实施若返回 `permission_denials`，核对被拒操作是否已用其他获准方式完成，任何必要验收缺失都继续跟进，等待最终回执。恢复已耗尽或有执行副作用的异常，按日志核对后决定是否续接，并仅在确需用户处理时汇报阻塞。历史尚未启用自动恢复的无工具实施任务，可直接按原需求 ID 使用 `implement --continue-delivery --wait`；历史评议以当前方案轮次和实际有效结论为准，完整依据的 `APPROVED` 可直接通过 `resume --consultation` 接回。
