@@ -1003,10 +1003,6 @@ def claude_implementation_command(state, resume_session=None):
     session = resume_session or state.get("session_id")
     if session:
         argv += ["--resume", session]
-    # CLI 会话设置覆盖用户全局 settings 中可能固定且缺少 Homebrew/nvm 的 PATH。
-    # 沿用 worker 的资源调度 PATH，避免子工具丢失名额控制。
-    runtime = resource_environment(ROOT, SETTINGS)
-    argv += ["--settings", json.dumps({"env": {"PATH": runtime.get("PATH", os.defpath)}})]
     for source, target in shared_node_dependencies(state, worktree):
         argv += ["--add-dir", str(source)]
         relative = target.relative_to(worktree)
@@ -1300,6 +1296,9 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
             env["DEV_AGENTS_PR_REVIEWER"] = state["pr_reviewer"]
         if state["backend"] == "claude":
             env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+            if state.get("prepared_from") and not state["read_only"]:
+                # 直接复用本次启动环境，不为 Claude 的会话设置再初始化一遍代理。
+                argv += ["--settings", json.dumps({"env": {"PATH": env.get("PATH", os.defpath)}})]
         with subprocess.Popen(argv, cwd=worktree, stdin=task, stdout=events, stderr=errors,
                               start_new_session=True, env=env) as proc:
             try:
@@ -1657,7 +1656,6 @@ def launch():
     hook = config.get("dev-agents-controller", {})
     if not hook.get("enabled", True) or not hook.get("PreInvocation") or not hook.get("PreToolUse"):
         raise ValueError("Dev-Hub 总管 Hook 未完整启用")
-    storage.scheduled_maintenance()
     environment = dict(os.environ, DEV_AGENTS_CONTROLLER="1", DEV_AGENTS_CONTROLLER_BACKEND="agy")
     bind_controller_terminal(environment)
     return subprocess.call([binary_path, "--model", CONTROLLER_MODEL,
@@ -1933,7 +1931,7 @@ def maintenance(args):
         if args.scheduled:
             if not config["automatic"]:
                 return {"disabled": True}
-            if marker.is_file() and time.time() - marker.stat().st_mtime < storage.maintenance_interval(ROOT):
+            if not storage.maintenance_due(marker, ROOT):
                 return {"scheduled_recently": True}
             write_state(marker, {"started_at": timestamp()})
         low_disk = storage.low_disk(ROOT)
@@ -1961,7 +1959,7 @@ def maintenance(args):
                         reasons["运行中或有待补充"] += 1
                         continue
                     if any(read_state(other)["status"] in ACTIVE or pending_notes(other)
-                           for other in groups[task_group(state)]):
+                           for other in groups[task_group(state)] if other != job):
                         reasons["关联需求正在处理"] += 1
                         continue
                     idle = storage.age_hours(state.get("updated_at") or state.get("created_at"))

@@ -28,14 +28,14 @@ function packageCommandIndex(args, start = 0) {
 
 function heavyCommand(argv) {
   if (!argv[1]) return false;
+  const args = argv.slice(2);
+  if (args.some(arg => ['--help', '-h', '--version', '-v', '--watch'].includes(arg))) return false;
   let entry;
   try {
     entry = fs.realpathSync(argv[1]).replaceAll('\\', '/');
   } catch {
     return false;
   }
-  const args = argv.slice(2);
-  if (args.some(arg => ['--help', '-h', '--version', '-v', '--watch'].includes(arg))) return false;
   if (/(?:\/npm\/bin\/npm-cli\.js|\/pnpm\.(?:c?js|mjs)|\/yarn(?:\.js|\.cjs))$/.test(entry)) {
     const command = packageCommandIndex(args);
     if (command < 0) return false;

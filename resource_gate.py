@@ -47,12 +47,13 @@ def environment(state_dir, settings, base=None):
     config = limits(settings)
     preload = "--require=" + json.dumps(str(SOURCE / "resource_preload.cjs"))
     shim = str(SOURCE / "resource_shims")
+    path = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != shim)
     if not config["enabled"]:
         for key in ("DEV_AGENTS_RESOURCE_ROOT", "DEV_AGENTS_RESOURCE_LIMITS", "DEV_AGENTS_RESOURCE_PYTHON", "DEV_AGENTS_RESOURCE_RUNNER", "DEV_AGENTS_REAL_GIT", OWNER):
             env.pop(key, None)
         if "NODE_OPTIONS" in env:
             env["NODE_OPTIONS"] = env["NODE_OPTIONS"].replace(preload, "").strip()
-        env["PATH"] = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != shim)
+        env["PATH"] = path
         return env
     root = Path(state_dir) / "resources"
     if not root.is_dir():
@@ -68,7 +69,6 @@ def environment(state_dir, settings, base=None):
     options = env.get("NODE_OPTIONS", "")
     if preload not in options:
         env["NODE_OPTIONS"] = (options + " " + preload).strip()
-    path = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != shim)
     env["DEV_AGENTS_REAL_GIT"] = shutil.which("git", path=path) or "/usr/bin/git"
     env["PATH"] = shim + os.pathsep + path
     return env
