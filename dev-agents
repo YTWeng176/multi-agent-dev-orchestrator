@@ -567,6 +567,8 @@ def ready_plan(plan_job):
         plan = read_state(plan_job)
         if plan.get("purpose") != "requirement" or plan["status"] != "done":
             raise ValueError("需要已完成的 prepare 需求任务")
+        if plan.get("handoff_status") == "UNCLASSIFIED":
+            raise ValueError("自由文本回执仅供核对，需要明确的 READY 任务书")
         if plan.get("analysis_only"):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
@@ -1456,9 +1458,13 @@ def collect_result(job, state, outcome):
         if state.get("purpose") == "requirement":
             outcome["failure_kind"] = "invalid_handoff"
     if outcome["status"] == "done" and state.get("purpose") == "requirement":
-        decision, _, body = result.read_text(encoding="utf-8").partition("\n")
+        answer = result.read_text(encoding="utf-8")
+        decision, _, body = answer.partition("\n")
         decision = decision.strip()
-        if not outcome.get("session_id") or decision not in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"} or not body.strip():
+        if decision not in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"} and outcome.get("session_id"):
+            # 自由文本只能交回总管判断。不能推断为可实施，也不确认消费排队补充。
+            outcome.update(handoff_status="UNCLASSIFIED")
+        elif not outcome.get("session_id") or not body.strip():
             outcome.update(status="failed", failure_kind="invalid_handoff", error="负责人缺少有效状态、正文或会话 ID")
         else:
             if decision == "NEEDS_REVIEW" and not review_pending(state):
@@ -1615,7 +1621,7 @@ def worker(job, lease_fd):
             update(job, state, status="preparing")
             outcome = run_with_recovery(job, folder, state)
             count = state.pop("pending_count", 0)
-            if count and outcome["status"] == "done":
+            if count and outcome["status"] == "done" and outcome.get("handoff_status") != "UNCLASSIFIED":
                 # 队列只允许尾部追加，持有任务租约时只有本轮能确认这批补充。
                 with pending_lock(job):
                     notes = pending_notes(job)

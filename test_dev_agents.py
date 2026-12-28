@@ -1758,9 +1758,11 @@ time.sleep(0.7)
         self.assertEqual(changed["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
-    def test_invalid_owner_retries_and_preserves_unprocessed_notes(self):
+    def test_unclassified_owner_and_invalid_empty_receipt(self):
         plan = self.prepare("进度\nREADY\n缺少正式回执")
-        self.assertEqual(plan["recovery"]["attempt"], 2)
+        self.assertEqual(plan["handoff_status"], "UNCLASSIFIED")
+        self.assertNotIn("recovery", plan)
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
         self.cli("defer", plan["id"], "--text", "补充要求：补充第一批")
         original = (self.bins / "agy").read_text()
         self.fake("agy", """
@@ -2029,12 +2031,12 @@ time.sleep(0.7)
                                     input=json.dumps(event), env=self.env, text=True,
                                     capture_output=True, check=True)
             message = json.loads(result.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn(style, message)
+            self.assertEqual(style in message, event["invocationNum"] == 0)
         for event in ("SessionStart", "UserPromptSubmit"):
             result = subprocess.run([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
                                     input=json.dumps({"hook_event_name": event, "source": "compact"}), env=self.env,
                                     text=True, capture_output=True, check=True)
-            self.assertIn(style, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(style in json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], event == "SessionStart")
 
     def test_agy_controller_explicitly_passes_native_tools(self):
         for name in ("write_file", "replace_file_content", "view_file", "run_command"):
@@ -2052,7 +2054,7 @@ time.sleep(0.7)
             for number in (0, 1, 20):
                 output = controller_hook.reminder({"invocationNum": number})
                 message = output["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("直接创建或编辑", message)
+                self.assertIn("开发总管", message)
                 if number == 0:
                     self.assertIn(plan["id"], message)
 
@@ -2437,6 +2439,9 @@ class OrcaHubTests(unittest.TestCase):
         brief = self.home / "task"
         brief.write_text("只读核对")
         for agent in ("codex", "claude", "antigravity"):
+            cmd, body = json.loads(self.invoke("worker", "analysis", agent, "取证", "--text", "短任务", "--worktree", "current"))
+            self.assertIn("短任务", body)
+            self.invoke("worker", "analysis", agent, "取证", brief, "--text", "重复", "--worktree", "current", success=False)
             args = ("worker", "analysis", agent, "取证", brief, "--worktree", "current")
             cmd, body = json.loads(self.invoke(*args))
             self.assertIn(agent, cmd)

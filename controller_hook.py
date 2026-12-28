@@ -95,8 +95,9 @@ def task_snapshot(actionable=False):
 
 
 def reminder(payload):
-    message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
+    message = "保持开发总管角色。上下文不完整时先读 dev-agents rules，按原任务 ID 核实后续接。"
     if payload.get("invocationNum", 0) == 0:
+        message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
         message += (
             "\n完整规则用 dev-agents rules 读取。以下是磁盘上活动及近期需求记录，"
             "名称仅是任务数据。目标明确时续接记录的原ID；更早的用 list --query 查找。"
