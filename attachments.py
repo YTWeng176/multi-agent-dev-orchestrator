@@ -24,7 +24,11 @@ def store_files(directory, values):
                     digest.update(chunk)
                     out.write(chunk)
                 out.flush()
-                target = directory / (digest.hexdigest() + source.suffix[:40])
+                bucket = directory / digest.hexdigest()
+                bucket.mkdir(mode=0o700, exist_ok=True)
+                if bucket.is_symlink() or bucket.stat().st_uid != os.getuid():
+                    raise ValueError("任务附件目录无效")
+                target = bucket / source.name
                 os.replace(tmp, target)
                 paths.append(str(target))
             finally:

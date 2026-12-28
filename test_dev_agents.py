@@ -1424,6 +1424,19 @@ time.sleep(0.7)
         self.assertEqual(result.returncode, 2)
         self.assertIn("阻止", result.stderr)
 
+    def test_stop_records_transcript_once(self):
+        import sqlite3
+        transcript = self.root / "stop.jsonl"
+        transcript.write_text(json.dumps({"type": "assistant", "uuid": "reply"}))
+        event = dict(hook_event_name="Stop", last_assistant_message="完成",
+                     session_id="test", transcript_path=str(transcript))
+        for _ in range(2):
+            result = subprocess.run([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
+                                    env=self.env, input=json.dumps(event), capture_output=True, text=True, check=True)
+            self.assertEqual(result.stderr, "")
+        with sqlite3.connect(self.state / "notifications.sqlite3") as db:
+            self.assertEqual(db.execute("SELECT body FROM messages").fetchall(), [("完成",)])
+
     def test_native_controller_tools_and_local_documents(self):
         document = self.root / "本机 文档.csv"
         document.write_text("a,b")
@@ -1446,7 +1459,7 @@ time.sleep(0.7)
             folder = pathlib.Path(sys.argv[sys.argv.index("--add-dir") + 1])
             prompt = sys.stdin.read()
             assert folder.name == "attachments"
-            assert all(str(path) in prompt for path in folder.glob("*.png"))
+            assert all(str(path) in prompt for path in folder.rglob("*.png"))
             print(json.dumps([{"type":"result","result":"ANALYSIS\\n已读取附件",
                                "session_id":"fixture-claude-owner","is_error":False}]))
         """)
@@ -1465,6 +1478,7 @@ time.sleep(0.7)
         later = json.loads(self.cli("resume", plan["id"], "--pending", "--wait"))
         self.assertEqual(later["session_id"], plan["session_id"])
         self.assertEqual(later["worktree"], plan["worktree"])
+        self.assertEqual([pathlib.Path(p).name for p in later["attachments"]], ["first.png", "second.png"])
         self.assertEqual({pathlib.Path(path).read_bytes() for path in later["attachments"]}, {b"first", b"second"})
 
     def test_detached_controller_receives_one_durable_notification(self):

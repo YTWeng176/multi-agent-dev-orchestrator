@@ -81,6 +81,10 @@ esac
         (hub / "delivery-policy.md").write_text("test")
         brief = self.root / "brief"
         brief.write_text("运维验收")
+        old = self.root / "旧 表.csv"
+        new = self.root / "新 表.csv"
+        old.write_text("1")
+        new.write_text("2")
         orca = self.root / "orca"
         orca.write_text('#!/usr/bin/env python3\nimport sys,json\nprint(json.dumps([sys.argv[1:],sys.stdin.read()]))\n')
         orca.chmod(0o700)
@@ -99,13 +103,13 @@ esac
                 future = pool.submit(respond)
                 for agent in ("codex", "claude", "antigravity"):
                     args = [desk.SOURCE / "orca-hub", "worker", "ops", agent, "核对", brief,
-                            "--worktree", "current", "--ops", "lab", "identity", "--model", "selected", "--attachment", brief]
+                            "--worktree", "current", "--ops", "lab", "identity", "--model", "selected", "--attachment", old, "--attachment", new]
                     cmd, body = json.loads(subprocess.check_output(args, env=env, text=True))
                     self.assertEqual(cmd[cmd.index("--agent") + 1], agent)
                     self.assertEqual(cmd[cmd.index("--model") + 1], "selected")
                     self.assertIn("verified", body)
-                    copy = next(line for line in body.splitlines() if line.startswith(str(hub / "state")))
-                    self.assertEqual(Path(copy).read_bytes(), brief.read_bytes())
+                    copies = [Path(line) for line in body.splitlines() if line.startswith(str(hub / "state"))]
+                    self.assertEqual([(f.name, f.read_text()) for f in copies], [(old.name, "1"), (new.name, "2")])
                     self.assertNotIn("example.invalid", body)
                     self.assertNotIn("ssh-login", body)
                 future.result()

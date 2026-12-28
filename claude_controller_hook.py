@@ -4,6 +4,7 @@
 import json
 import sys
 import uuid
+from pathlib import Path
 
 import controller_hook
 from dev_agents_config import STATE_DIR, default_project_hint, rule_text
