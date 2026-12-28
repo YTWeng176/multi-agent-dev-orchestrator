@@ -1758,9 +1758,24 @@ time.sleep(0.7)
         self.assertEqual(changed["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
-    def test_invalid_owner_retries_and_preserves_unprocessed_notes(self):
+    def test_unclassified_review_and_actionable(self):
+        plan = self.prepare("进度\nNEEDS_REVIEW\n请评议")
+        self.assertTrue(plan["review_required"])
+        for i in range(5):
+            folder = self.state / "jobs" / f"{i:012x}"
+            folder.mkdir()
+            (folder / "state.json").write_text(json.dumps(dict(id=folder.name, name="较新任务",
+                backend="agy", status="done", updated_at="2099")))
+        self.assertIn(plan["id"], [item["id"] for item in json.loads(self.cli("list", "--actionable"))])
+        updated = self.resume(plan["id"], "补充要求：核实", "--wait")
+        self.assertEqual(updated["handoff_status"], "NEEDS_REVIEW")
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+
+    def test_unclassified_owner_and_invalid_empty_receipt(self):
         plan = self.prepare("进度\nREADY\n缺少正式回执")
-        self.assertEqual(plan["recovery"]["attempt"], 2)
+        self.assertEqual(plan["handoff_status"], "UNCLASSIFIED")
+        self.assertNotIn("recovery", plan)
+        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
         self.cli("defer", plan["id"], "--text", "补充要求：补充第一批")
         original = (self.bins / "agy").read_text()
         self.fake("agy", """
@@ -1783,12 +1798,18 @@ time.sleep(0.7)
         original = (self.bins / "agy").read_text()
         self.fake("agy", """
             import json
+            print(json.dumps({"event":"result","result":{"status":"SUCCESS","conversation_id":"fixture-owner","response":"补充分析文本"}}))
+        """)
+        self.resume(plan["id"], "保留第二轮追加要求", "--wait")
+        self.fake("agy", """
+            import json
             print(json.dumps({"event":"result","result":{"status":"ERROR","conversation_id":"fixture-owner","error":"Individual quota reached"}}))
         """)
         self.fake("claude", """
             import json, sys
             assert "--resume" not in sys.argv
-            assert "原任务书" in sys.stdin.read()
+            prompt = sys.stdin.read()
+            assert all(x in prompt for x in ("原任务书", "保留第二轮追加要求", "补充分析文本"))
             print(json.dumps({"type":"result","result":"READY\\n更新任务书","session_id":"other-owner"}))
         """)
         backup = self.resume(plan["id"], "补充要求：先核对", "--wait")
@@ -1798,7 +1819,7 @@ time.sleep(0.7)
         restored = self.resume(plan["id"], "补充要求：继续", "--restore-owner", "--wait")
         self.assertEqual(restored["session_id"], plan["session_id"])
         self.assertEqual(restored["worktree"], plan["worktree"])
-        self.assertIn("更新任务书", (pathlib.Path(plan["run_dir"]) / "round-3/request.md").read_text())
+        self.assertIn("更新任务书", (pathlib.Path(plan["run_dir"]) / "round-4/request.md").read_text())
 
     def test_complex_requirement_needs_bound_second_opinion(self):
         plan = self.prepare("READY\n初稿", "--review-required")
@@ -2029,12 +2050,12 @@ time.sleep(0.7)
                                     input=json.dumps(event), env=self.env, text=True,
                                     capture_output=True, check=True)
             message = json.loads(result.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn(style, message)
+            self.assertEqual(style in message, event["invocationNum"] == 0)
         for event in ("SessionStart", "UserPromptSubmit"):
             result = subprocess.run([sys.executable, str(SCRIPT.with_name("claude_controller_hook.py"))],
                                     input=json.dumps({"hook_event_name": event, "source": "compact"}), env=self.env,
                                     text=True, capture_output=True, check=True)
-            self.assertIn(style, json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(style in json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"], event == "SessionStart")
 
     def test_agy_controller_explicitly_passes_native_tools(self):
         for name in ("write_file", "replace_file_content", "view_file", "run_command"):
@@ -2044,6 +2065,14 @@ time.sleep(0.7)
                                           input=json.dumps(payload), env=self.env, text=True)
             self.assertEqual(json.loads(raw), {"decision": "allow"})
 
+    def test_agy_new_user_turn_resets_invocation_number(self):
+        import controller_hook
+        from unittest.mock import patch
+        with patch.object(controller_hook, "task_snapshot", return_value=[]) as snapshot:
+            for steps in (1, 4, 7):
+                controller_hook.reminder({"invocationNum": 0, "initialNumSteps": steps})
+            snapshot.assert_called_once_with()
+
     def test_controller_hook_restores_role_and_defers_native_tools(self):
         import controller_hook
         from unittest.mock import patch
@@ -2052,7 +2081,7 @@ time.sleep(0.7)
             for number in (0, 1, 20):
                 output = controller_hook.reminder({"invocationNum": number})
                 message = output["injectSteps"][0]["systemMessage"]["systemMessage"]
-                self.assertIn("直接创建或编辑", message)
+                self.assertIn("开发总管", message)
                 if number == 0:
                     self.assertIn(plan["id"], message)
 
@@ -2437,6 +2466,9 @@ class OrcaHubTests(unittest.TestCase):
         brief = self.home / "task"
         brief.write_text("只读核对")
         for agent in ("codex", "claude", "antigravity"):
+            cmd, body = json.loads(self.invoke("worker", "analysis", agent, "取证", "--text", "短任务", "--worktree", "current"))
+            self.assertIn("短任务", body)
+            self.invoke("worker", "analysis", agent, "取证", brief, "--text", "重复", "--worktree", "current", success=False)
             args = ("worker", "analysis", agent, "取证", brief, "--worktree", "current")
             cmd, body = json.loads(self.invoke(*args))
             self.assertIn(agent, cmd)

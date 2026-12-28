@@ -72,7 +72,9 @@ def worker(args):
             raise SystemExit("新工作树需要仓库、分支名与基线")
     elif args.repo or args.name or args.base_branch:
         raise SystemExit("已有工作树只需传选择器")
-    task = args.brief.read_text().strip()
+    if (args.brief is None) == (args.text is None):
+        raise SystemExit("提供简报文件或 --text 文本，二选一")
+    task = (args.brief.read_text() if args.brief else args.text).strip()
     if not task:
         raise SystemExit("简报为空")
     sections = ["本次仅作 Worker，禁止递归担任总管。", ROLES[args.role], task,
@@ -121,7 +123,8 @@ def main():
     dispatch.add_argument("role", choices=ROLES)
     dispatch.add_argument("agent", choices=AGENTS)
     dispatch.add_argument("title")
-    dispatch.add_argument("brief", type=Path)
+    dispatch.add_argument("brief", type=Path, nargs="?")
+    dispatch.add_argument("--text", help="短任务直接给出简报")
     dispatch.add_argument("--worktree", required=True)
     dispatch.add_argument("--attachment", action="append", default=[], help="交接本机文件（可重复）")
     dispatch.add_argument("--model", help="用户指定的 Orca 模型")

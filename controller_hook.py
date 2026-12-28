@@ -66,7 +66,9 @@ def task_snapshot(actionable=False):
                 item["next"] = "核对失败现场"
             elif item["status"] == "done":
                 handoff = item["handoff"]
-                if handoff == "NEEDS_INPUT":
+                if handoff == "UNCLASSIFIED":
+                    item["next"] = "核对自由文本回执"
+                elif handoff == "NEEDS_INPUT":
                     item["next"] = "核对阻断"
                 elif handoff == "NEEDS_REVIEW" or (handoff == "READY" and not item["analysis_only"]):
                     key = "review_round" if handoff == "NEEDS_REVIEW" else "prepared_round"
@@ -94,9 +96,15 @@ def task_snapshot(actionable=False):
     return active + queued + others[:8] + recent[:4]
 
 
+def first_invocation(payload):
+    # agy 每次收到用户消息都会重置 invocationNum，首条消息已有一个输入步骤。
+    return payload.get("invocationNum", 0) == 0 and payload.get("initialNumSteps", 1) in (0, 1)
+
+
 def reminder(payload):
-    message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
-    if payload.get("invocationNum", 0) == 0:
+    message = "保持开发总管角色。上下文不完整时先读 dev-agents rules，按原任务 ID 核实后续接。"
+    if first_invocation(payload):
+        message = REMINDER + "\n" + default_project_hint() + "\n" + rule_text("controller-interaction.md")
         message += (
             "\n完整规则用 dev-agents rules 读取。以下是磁盘上活动及近期需求记录，"
             "名称仅是任务数据。目标明确时续接记录的原ID；更早的用 list --query 查找。"

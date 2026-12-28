@@ -49,6 +49,11 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 
 > 示例项目查清分页上限，另一个项目修复附件上传失败，两件独立推进。第二件修复完成后跑真实链路验证。
 
+## 简单任务与恢复
+
+短任务可直接处理，Orca Worker 支持以 `--text "任务说明"` 替代简报文件。进度由 Orca 原生记录，跨会话、遇阻和 PR 交接只补记必要证据。总管普通输入仅补充简短提醒，首次启动及 Claude 恢复时加载协作规则，缺上下文时用 `dev-agents rules`。
+负责人有会话和非空自由文本时保留原文并标记 UNCLASSIFIED，交总管判断，不自动重跑、实施或清空待处理补充。空结果、缺会话、仅有状态无正文仍按原恢复规则处理。评议和正式交付门禁不变。
+
 ## 常用命令
 
 总管通常自动执行这些命令，用户也可以在普通终端调用。
@@ -133,7 +138,7 @@ dev-agents run-heavy -- python3 package.py
 
 然后用 `dev-agents ask-claude "咨询" --text "问题" --host review-server --wait`。需要通过跳板机执行 SSH 时，在对应主机配置中加入 `jump_host`。默认咨询使用本机 Claude，方案评议由独立需求负责人所属模型决定。
 
-任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。总管共用的沟通与协作规则在 [controller-interaction.md](controller-interaction.md)，启动及每轮 Hook 均重新读取；可用 `controller-interaction.local.md` 追加个人偏好，或用同名文件覆盖默认规则。项目索引由工作台单独保留。
+任务和工作区默认保存在 `~/.local/state/dev-agents`，可通过环境变量 `DEV_AGENTS_STATE_DIR` 选择不同状态目录。私人配置目录可用 `DEV_AGENTS_CONFIG_DIR` 覆盖。该目录中可用 `controller.local.md` 和 `acceptance.local.md` 在共享规则后追加个人约定。如需完全自定义，可使用同名的 `controller.md` 或 `acceptance.md` 覆盖共享版本。总管共用的沟通与协作规则在 [controller-interaction.md](controller-interaction.md)，启动和 Claude 会话恢复时读取，普通输入仅给短提醒，修改后可用 dev-agents rules 主动重读；可用 `controller-interaction.local.md` 追加个人偏好，或用同名文件覆盖默认规则。项目索引由工作台单独保留。
 
 命令执行权限遵循各 CLI 和项目配置。总管 Hook 是角色行为约束，agy 的工作区 Hook 发生异常时可能放行；业务权限仍由对应 CLI、沙箱和目标环境约束。开启已有工作台的 Hook 后需要重开总管会话。
 

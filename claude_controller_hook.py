@@ -67,7 +67,9 @@ def main():
             except Exception:
                 pass
     elif event in {'UserPromptSubmit', 'SessionStart'}:
-        result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': context()}}
+        message = context() if event == 'SessionStart' else (
+            '保持开发总管角色。缺少上下文时先读 dev-agents rules，按原任务 ID 核实进度。')
+        result = {'hookSpecificOutput': {'hookEventName': event, 'additionalContext': message}}
         try:
             if event == "SessionStart" and isinstance(payload.get("session_id"), str):
                 sid = str(uuid.UUID(payload["session_id"]))
