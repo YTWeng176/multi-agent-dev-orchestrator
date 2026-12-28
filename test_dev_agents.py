@@ -2104,7 +2104,7 @@ time.sleep(0.7)
             notifications.initialize(payload)
             append(2, "第一条新消息")
             notifications.collect(payload)
-            notifications.collect(payload)  # Stop 和 PostInvocation 可能读取同一回应。
+            notifications.collect(payload)  # 重复 Stop 不重发。
             append(3, "内部工具数据", "TOOL")
             append(4, "第二条新消息")
             notifications.collect(payload)
@@ -2418,7 +2418,7 @@ time.sleep(0.7)
         merged = json.loads(hooks.read_text())
         self.assertTrue(merged["existing"]["enabled"])
         self.assertIn("PreToolUse", merged["dev-agents-controller"])
-        self.assertIn("PostInvocation", merged["dev-agents-controller"])
+        self.assertNotIn("PostInvocation", merged["dev-agents-controller"])
         self.assertIn("Stop", merged["dev-agents-controller"])
         subprocess.run([sys.executable, str(installer)], env=env, check=True, capture_output=True)
 
