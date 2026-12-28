@@ -90,3 +90,51 @@ class SessionTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ssh.clear_stale_socket(path)
             self.assertTrue(path.is_file())
+
+    def test_ready_connected_does_not_launch_or_run_commands(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.object(pathlib.Path, "is_socket", return_value=True), \
+                patch.object(ssh.subprocess, "call", return_value=0) as check, patch.object(ssh.subprocess, "run") as launch:
+            self.assertEqual(ssh.run(self.settings, root, "ssh-ready", "demo", []), 0)
+            self.assertEqual(check.call_count, 1)
+            self.assertEqual(check.call_args.args[0][-3:-1], ["-O", "check"])
+            launch.assert_not_called()
+
+    def test_ready_private_terminal_and_cleanup(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.object(ssh.sys, "platform", "darwin"), \
+                patch.object(ssh.subprocess, "run") as launch:
+            def inspect(argv, **kw):
+                self.assertEqual(argv[:4], ["/usr/bin/open", "-g", "-b", "com.apple.Terminal"])
+                script = pathlib.Path(argv[-1])
+                self.assertEqual(script.stat().st_mode & 0o777, 0o700)
+                self.assertIn("ssh-login demo", script.read_text())
+                self.assertNotIn("DEV_AGENTS_CONTROLLER", script.read_text())
+                self.assertNotIn("example.invalid", script.read_text())
+                (script.parent / "failed").touch()
+            launch.side_effect = inspect
+            with self.assertRaisesRegex(ValueError, "登录失败"):
+                ssh.run(self.settings, root, "ssh-ready", "demo", [])
+            self.assertEqual(launch.call_count, 1)
+            self.assertFalse(pathlib.Path(launch.call_args.args[0][-1]).exists())
+
+    def test_ready_timeout_does_not_retry(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.object(ssh.sys, "platform", "darwin"), \
+                patch.object(ssh.subprocess, "run") as launch, patch.object(ssh.time, "monotonic", side_effect=[0, 1, 302]):
+            with self.assertRaisesRegex(ValueError, "超时"):
+                ssh.run(self.settings, root, "ssh-ready", "demo", [])
+            self.assertEqual(launch.call_count, 1)
+
+    def test_ready_worker_only_reports_missing_connection(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as root, patch.dict(ssh.os.environ, DEV_AGENTS_WORKER="test"), \
+                patch.object(ssh.subprocess, "run") as launch:
+            for action in ("ssh", "ssh-ready"):
+                with self.assertRaisesRegex(ValueError, "SSH_WAIT demo"):
+                    ssh.run(self.settings, root, action, "demo", [])
+            launch.assert_not_called()
+            self.assertFalse((pathlib.Path(root) / "ssh").exists())
+
+    def test_login_target_drift_blocks_before_authentication(self):
+        with patch.dict(ssh.os.environ, DEV_AGENTS_SSH_TARGET="other"), patch.object(ssh, "require_terminal"), \
+                patch.object(ssh.subprocess, "call") as call:
+            with self.assertRaisesRegex(ValueError, "登录目标已变化"):
+                ssh.run(self.settings, "/tmp", "ssh-login", "demo", [])
+            call.assert_not_called()

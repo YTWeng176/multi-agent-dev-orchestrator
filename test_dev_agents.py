@@ -2148,6 +2148,15 @@ time.sleep(0.7)
         implementation = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual(implementation["prepared_from"], plan["id"])
 
+    def test_ssh_preflight_failure_does_not_advance_task(self):
+        plan = self.prepare("READY\n任务书")
+        state = pathlib.Path(plan["run_dir"]) / "state.json"
+        before = state.read_bytes()
+        attempt = self.invoke("resume", plan["id"], "--ssh-ready", "unknown", "--text", "继续")
+        self.assertNotEqual(attempt.returncode, 0)
+        self.assertIn("未登记", attempt.stderr)
+        self.assertEqual(state.read_bytes(), before)
+
     def test_controller_interaction_rules_reinjected_for_both_backends(self):
         style = (SCRIPT.parent / "controller-interaction.md").read_text().strip()
         self.assertIn("🙋 需要你决定的：无", style)
@@ -2637,6 +2646,21 @@ class OrcaHubTests(unittest.TestCase):
             self.assertIn(agent, cmd)
             self.assertIn((self.hub / filename).read_text(), cmd[cmd.index("--prompt")+1])
             self.assertIn("run-current", cmd[cmd.index("--prompt")+1])
+
+    def test_ssh_worker_guidance_and_preflight(self):
+        self.invoke("install")
+        (self.home / "settings.json").write_text(json.dumps({
+            "ssh_targets": {"demo": {"host": "example.invalid", "user": "reader"}}}))
+        brief = self.home / "task"
+        brief.write_text("只读核对")
+        for agent in ("codex", "claude", "antigravity"):
+            args = ("worker", "analysis", agent, "取证", brief, "--worktree", "current")
+            cmd, body = json.loads(self.invoke(*args))
+            self.assertIn(agent, cmd)
+            self.assertIn("SSH_WAIT", body)
+            self.assertIn("demo", body)
+            self.assertNotIn("example.invalid", body)
+            self.assertEqual(self.invoke(*args, "--ssh-ready", "missing", success=False), "")
 
     def test_worker_roles(self):
         self.invoke("install")

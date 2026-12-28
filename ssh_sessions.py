@@ -2,6 +2,9 @@
 import fcntl
 import hashlib
 import socket
+import shlex
+import tempfile
+import time
 import os
 from pathlib import Path
 import re
@@ -31,6 +34,75 @@ def targets(settings, root):
     return result
 
 
+def wait_for_login(path, alias, active):
+    """Only the original caller continues. Never queue a remote command for replay."""
+    if active():
+        return 0
+    manual = f"请在本机终端执行 dev-agents ssh-login {alias}"
+    if os.getenv("DEV_AGENTS_WORKER"):
+        raise ValueError(f"SSH_WAIT {alias}，交由总管在原任务续接前执行 ssh-ready")
+    if sys.platform != "darwin":
+        raise ValueError(manual)
+    deadline = time.monotonic() + 300
+    request = path.parent / (path.name + ".request")
+    if request.is_symlink():
+        raise ValueError("SSH 等待锁被重定向")
+    with request.open("a") as lock:
+        joined = False
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                joined = True
+                time.sleep(0.5)
+        else:
+            raise ValueError("等待已有 SSH 登录超时，未派发")
+        if active():
+            return 0
+        if joined:
+            raise ValueError("已有 SSH 登录未完成，未重复请求或派发")
+        with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+            script = Path(tmp) / f"SSH-{alias}.command"
+            failed = Path(tmp) / "failed"
+            # Terminal receives only the registered alias and local paths. No task input or remote command.
+            cmd = shlex.join([sys.executable, str(Path(__file__).resolve().with_name("dev-agents")),
+                              "ssh-login", alias])
+            script.write_text(
+                "#!/bin/sh\nset -eu\n"
+                f"export DEV_AGENTS_CONFIG_DIR={shlex.quote(str(CONFIG_DIR))}\n"
+                f"export DEV_AGENTS_STATE_DIR={shlex.quote(str(path.parent.parent))}\n"
+                f"export DEV_AGENTS_SSH_TARGET={path.name}\n"
+                f"echo '请核对 SSH 目标 {alias}，仅在此窗口完成认证。'\n"
+                f"if {cmd}; then echo '认证完成，可关闭此窗口。'; "
+                f"else touch {shlex.quote(str(failed))}; echo '认证失败，未派发。'; exit 1; fi\n")
+            script.chmod(0o700)
+            print(f"等待 {alias} 的独立终端认证，最多 5 分钟，成功后自动继续", file=sys.stderr, flush=True)
+            try:
+                subprocess.run(["/usr/bin/open", "-g", "-b", "com.apple.Terminal", str(script)],
+                               timeout=10, check=True)
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise ValueError(f"无法打开独立终端，{manual}") from exc
+            while time.monotonic() < deadline:
+                if failed.exists():
+                    raise ValueError("SSH 登录失败，未派发或自动重试")
+                if active():
+                    return 0
+                time.sleep(0.5)
+    raise ValueError("SSH 登录等待超时，未派发；请关闭未完成的登录窗口")
+
+
+def guidance(settings, root):
+    aliases = optional(targets, settings, root)
+    if not aliases:
+        return ""
+    cli = shlex.quote(str(Path(__file__).resolve().with_name("dev-agents")))
+    return (f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
+            f"实际执行 {cli} ssh <别名> [只读远端命令]，菜单模式不带命令。"
+            "核对脱敏结果，不只交命令。无主连接时向总管报告 SSH_WAIT <别名> 和未完成步骤，"
+            "不自行认证或重放结果不明的操作，不索取或输出凭据。")
+
+
 def run(settings, root, action, alias, command, keychain=False):
     info = targets(settings, root).get(alias)
     if not info:
@@ -39,6 +111,9 @@ def run(settings, root, action, alias, command, keychain=False):
     directory = path.parent
     if action == "ssh-login":
         require_terminal()
+        if os.getenv("DEV_AGENTS_SSH_TARGET", path.name) != path.name:
+            raise ValueError("登录目标已变化，请重新核对")
+    if action == "ssh-login" or (action == "ssh-ready" and not os.getenv("DEV_AGENTS_WORKER")):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     if directory.exists() and (directory.is_symlink() or directory.stat().st_uid != os.getuid()
                                or directory.stat().st_mode & 0o077):
@@ -59,6 +134,10 @@ def run(settings, root, action, alias, command, keychain=False):
         return path.is_socket() and subprocess.call(
             [*base, "-O", "check", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
 
+    if action == "ssh-ready":
+        status = wait_for_login(path, alias, active)
+        print(f"{alias} SSH 主连接已就绪", file=sys.stderr)
+        return status
     if action == "ssh-login":
         with (directory / (path.name + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -75,6 +154,8 @@ def run(settings, root, action, alias, command, keychain=False):
                                      env=dict(os.environ, SSH_ASKPASS_REQUIRE="never"))
             return status or subprocess.call([*base, "-O", "check", target])
     if not active():
+        if os.getenv("DEV_AGENTS_WORKER"):
+            raise ValueError(f"SSH_WAIT {alias}，请总管核实后通过 --ssh-ready 续接")
         raise ValueError(f"没有有效的 SSH 主连接，请在本机终端运行 dev-agents ssh-login {alias} 后续接原任务")
     # check 和打开通道之间可能断线，禁止 SSH 自动回退到新的 TCP 登录。
     options = ["-oBatchMode=yes", "-oProxyCommand=/usr/bin/false", "-oControlMaster=no"]
