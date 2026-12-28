@@ -1465,7 +1465,9 @@ def collect_result(job, state, outcome):
             # 自由文本只能交回总管判断。不能推断为可实施，也不确认消费排队补充。
             outcome.update(handoff_status="UNCLASSIFIED")
             if any(line.strip() == "NEEDS_REVIEW" for line in body.splitlines()):
-                outcome.update(review_required=True, review_verdict=None, consultation_id=None, review_count=0)
+                outcome.update(review_required=True)
+                if not review_pending(state):
+                    outcome.update(review_verdict=None, consultation_id=None, review_count=0)
         elif not outcome.get("session_id") or not body.strip():
             outcome.update(status="failed", failure_kind="invalid_handoff", error="负责人缺少有效状态、正文或会话 ID")
         else:
