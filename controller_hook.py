@@ -66,7 +66,9 @@ def task_snapshot(actionable=False):
                 item["next"] = "核对失败现场"
             elif item["status"] == "done":
                 handoff = item["handoff"]
-                if handoff == "NEEDS_INPUT":
+                if handoff == "UNCLASSIFIED":
+                    item["next"] = "核对自由文本回执"
+                elif handoff == "NEEDS_INPUT":
                     item["next"] = "核对阻断"
                 elif handoff == "NEEDS_REVIEW" or (handoff == "READY" and not item["analysis_only"]):
                     key = "review_round" if handoff == "NEEDS_REVIEW" else "prepared_round"
