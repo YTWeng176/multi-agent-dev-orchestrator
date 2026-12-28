@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
+from attachments import store_files
 import ssh_sessions
 import ops_desk
 from dev_agents_config import SETTINGS, STATE_DIR, DEFAULT_PROJECT_NAME, DEFAULT_REPO, SOURCE, rule_text
@@ -76,6 +77,13 @@ def worker(args):
         raise SystemExit("简报为空")
     sections = ["本次仅作 Worker，禁止递归担任总管。", ROLES[args.role], task,
                 (HUB / "delivery-policy.md").read_text()]
+    if args.attachment:
+        # 本机 Worker 的简报只带副本路径，不向命令行或仓库写入文件内容。
+        try:
+            copies = store_files(Path(tempfile.mkdtemp(dir=HUB / "state")), args.attachment)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(str(exc))
+        sections.append("本机任务附件，按需读取副本：" + "\n" + "\n".join(copies))
     if args.role == "ops":
         if not args.ops or args.ssh_ready is not None or args.worktree == "new-top-level":
             raise SystemExit("运维角色需要已有工作台和 --ops 别名 指标，不能混用 --ssh-ready")
@@ -115,6 +123,7 @@ def main():
     dispatch.add_argument("title")
     dispatch.add_argument("brief", type=Path)
     dispatch.add_argument("--worktree", required=True)
+    dispatch.add_argument("--attachment", action="append", default=[], help="交接本机文件（可重复）")
     dispatch.add_argument("--model", help="用户指定的 Orca 模型")
     dispatch.add_argument("--ops", nargs=2, metavar=("别名", "指标"))
     dispatch.add_argument("--ssh-ready", metavar="别名", help="等待本人终端认证成功再派发")

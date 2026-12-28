@@ -3,29 +3,13 @@
 
 import json
 import re
-import shlex
-import shutil
 import sys
 from pathlib import Path
-from urllib.parse import urlsplit
-from dev_agents_config import DISPATCHER, STATE_DIR, WORKSPACE, SOURCE, rule_path, default_project_hint, rule_text
+from dev_agents_config import STATE_DIR, default_project_hint, rule_text
 import controller_notifications
 import storage_lifecycle
 
 STATE = STATE_DIR
-COMMANDS = {
-    "prepare", "resume", "defer", "pending", "plan-review", "implement",
-    "ask-claude", "list", "status", "result", "wait", "log", "cancel", "doctor", "rules", "notifications",
-    "storage", "close", "delivery",
-}
-STATUS_TOOLS = {
-    "command_status", "check_command_status", "wait_for_command",
-    "ask_user", "ask_user_question", "request_user_input", "notify_user", "task_boundary",
-}
-READABLE = {(WORKSPACE / "GEMINI.md").resolve(),
-            rule_path("controller.md").resolve(), rule_path("acceptance.md").resolve(),
-            rule_path("controller-interaction.md").resolve(),
-            (SOURCE / "README.md").resolve()}
 REMINDER = (
     "你是开发总管，负责统筹和交付。在用户授权范围内可直接使用当前环境提供的工具。整理数据、生成或修改文件、核对结果等可直接完成的事项自行处理。需要并行、隔离或独立评审时按任务分工派发。"
     "补充优先用原需求ID resume，运行中用 defer，等回报后 resume --pending；"
@@ -38,7 +22,6 @@ REMINDER = (
     "用户要求查看报告、任务或验收文件时可直接用 code 打开已有文件，"
     "用 open 打开 GitHub PR 链接。"
 )
-DENY = "总管工具参数格式无效，无法识别请求。"
 
 
 def task_snapshot(actionable=False):
@@ -123,190 +106,14 @@ def reminder(payload):
     return {"injectSteps": [{"systemMessage": {"systemMessage": message}}]}
 
 
-def repository_metadata(argv):
-    # 只对这些 Git 元数据命令做快捷处理。
-    if len(argv) < 4 or argv[1] != "-C":
-        return False
-    tail = argv[3:]
-    if tail in (["remote", "-v"], ["remote", "get-url", "origin"],
-                ["rev-parse", "--show-toplevel"], ["rev-parse", "HEAD"]):
-        return True
-    ref = r"(?:origin/)?[a-zA-Z0-9][a-zA-Z0-9._/-]*"
-    if len(tail) == 2 and tail[0] == "rev-parse":
-        return bool(re.fullmatch(ref, tail[1]))
-    if len(tail) == 3 and tail[:2] == ["fetch", "origin"]:
-        return bool(re.fullmatch(ref, tail[2])) and not tail[2].startswith("origin/")
-    return False
-
-
-def editor_binary():
-    return shutil.which("code") or (
-        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-        if sys.platform == "darwin" and Path(
-            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-        ).is_file() else None
-    )
-
-
-def browser_opener():
-    return "/usr/bin/open" if sys.platform == "darwin" else shutil.which("xdg-open")
-
-
-def matches_binary(requested, name, executable):
-    if requested == name:
-        return True
-    try:
-        return bool(executable and Path(requested).is_absolute()
-                    and Path(requested).resolve() == Path(executable).resolve())
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
-def open_files(args, cwd):
-    editor = editor_binary()
-    if not editor:
-        return None
-    options = []
-    if args and args[0] in {"-r", "--reuse-window"}:
-        options = [args[0]]
-        args = args[1:]
-    if not args or any(arg.startswith("-") for arg in args):
-        return None
-    files = []
-    try:
-        base = Path(cwd).expanduser() if isinstance(cwd, str) else WORKSPACE
-        if not base.is_absolute():
-            return None
-        for arg in args:
-            path = (base / Path(arg).expanduser()).resolve(strict=True)
-            if not path.is_file() or path.suffix.lower() == ".code-workspace":
-                return None
-            files.append(str(path))
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return [editor, *options, *files]
-
-
-def github_pr_url(value):
-    if any(character.isspace() or ord(character) < 32 for character in value):
-        return False
-    try:
-        url = urlsplit(value)
-    except ValueError:
-        return False
-    return (url.scheme == "https" and url.netloc.lower() == "github.com"
-            and bool(re.fullmatch(
-                r"/[a-zA-Z0-9-]+/(?!\.{1,2}/)[a-zA-Z0-9_.-]+/pull/[1-9][0-9]*(?:/(?:files|checks|commits))?/?",
-                url.path)))
-
-
-def github_metadata(argv):
-    # 仅接受显式仓库和结构化状态字段，不允许正文、评论、日志、别名或任意 API。
-    action = tuple(argv[1:3])
-    fields = {
-        "pr": {"number", "title", "url", "state", "isDraft", "mergedAt", "mergeable", "mergeStateStatus",
-               "headRefName", "baseRefName", "headRefOid", "reviewDecision", "statusCheckRollup", "updatedAt"},
-        "issue": {"number", "title", "url", "state", "updatedAt"},
-        "run": {"databaseId", "status", "conclusion", "url", "headSha", "workflowName", "createdAt", "updatedAt"},
-    }
-    if len(action) != 2 or action[0] not in fields or action[1] not in {"list", "view", "checks"}:
-        return False
-    allowed = fields[action[0]]
-    if action[1] == "checks":
-        if action[0] != "pr":
-            return False
-        allowed = {"name", "state", "bucket", "link", "workflow", "startedAt", "completedAt"}
-    options = {}
-    for arg in argv[3:]:
-        if arg in {"-R", "--repo", "--json", "--limit", "--state"}:
-            if options.get("waiting"):
-                return False
-            options["waiting"] = "--repo" if arg == "-R" else arg
-        else:
-            key = options.pop("waiting", "number")
-            if key in options:
-                return False
-            options[key] = arg
-    if "waiting" in options or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-][A-Za-z0-9_.-]*", options.get("--repo", "")):
-        return False
-    if "--json" in options and not set(options["--json"].split(",")) <= allowed:
-        return False
-    if action[1] == "list":
-        return ("number" not in options and bool(re.fullmatch(r"[1-9][0-9]?|100", options.get("--limit", "30")))
-                and options.get("--state", "all") in {"all", "open", "closed", "merged"})
-    return ("--state" not in options and "--limit" not in options and
-            bool(re.fullmatch("[1-9][0-9]*", options.get("number", ""))) and
-            ("--json" in options or action[1] == "checks"))
-
-
-def command_arguments(command, cwd=None):
-    if not isinstance(command, str):
-        return None
-    try:
-        argv = shlex.split(command)
-    except (ValueError, TypeError):
-        return None
-    if not argv or any(arg in {";", "&&", "||", "|", "&", ">", ">>", "<", "<<"} for arg in argv):
-        return None
-    binary = argv[0]
-    if binary in {"dev-agents", str(DISPATCHER), "~/.local/bin/dev-agents"}:
-        if len(argv) < 2 or (argv[1] not in COMMANDS and argv[1:] not in (["--help"], ["-h"])):
-            return None
-        argv[0] = str(DISPATCHER)
-    elif matches_binary(binary, "gh", shutil.which("gh")) and github_metadata(argv) and shutil.which("gh"):
-        argv[0] = shutil.which("gh")
-    elif binary in {"git", "/usr/bin/git"} and repository_metadata(argv):
-        argv[0] = "/usr/bin/git"
-        argv[2] = str(Path(argv[2]).expanduser()) if argv[2].startswith("~/") else argv[2]
-    elif matches_binary(binary, "code", editor_binary()):
-        argv = open_files(argv[1:], cwd)
-    elif matches_binary(binary, "open", browser_opener()) or (sys.platform != "darwin" and binary == "xdg-open"):
-        if argv[1:3] == ["-a", "Visual Studio Code"]:
-            argv = open_files(argv[3:], cwd)
-        elif len(argv) == 2 and github_pr_url(argv[1]) and browser_opener():
-            argv = [browser_opener(), argv[1]]
-        else:
-            return None
-    else:
-        return None
-    if not argv:
-        return None
-    # 统一按参数重新引用，防止命令替换、重定向、管道等变成额外操作。
-    return shlex.join(argv)
-
-
-def gate(payload):
-    tool = payload.get("toolCall", {})
-    if not isinstance(tool, dict):
-        return {"decision": "deny", "reason": DENY}
-    name, args = tool.get("name"), tool.get("args", {})
-    if not isinstance(args, dict):
-        return {"decision": "deny", "reason": DENY}
-    if name in STATUS_TOOLS:
-        return {"decision": "allow"}
-    if name == "run_command":
-        command = command_arguments(args.get("CommandLine"), args.get("Cwd") or payload.get("cwd"))
-        if command and not any(arg == "--attachment" or arg.startswith("--attachment=") for arg in shlex.split(command)):
-            return {"decision": "allow", "overwrite": {"CommandLine": command}}
-    if name in {"view_file", "read_file"}:
-        target = args.get("AbsolutePath") or args.get("FilePath") or args.get("path")
-        try:
-            if isinstance(target, str) and Path(target).is_absolute() and Path(target).resolve() in READABLE:
-                return {"decision": "allow"}
-        except (OSError, RuntimeError, ValueError):
-            pass
-    # 只为已知调度操作提供快捷处理，其余工具交回客户端原生权限。
-    return {}
-
-
 def main():
     payload = json.load(sys.stdin)
     event = payload.get("hookEventName")
     if event == "PreInvocation":
         result = reminder(payload)
     elif event == "PreToolUse":
-        # agy 将空决策当作拒绝。无快捷处理时原样放行，不改写工具参数。
-        result = gate(payload) or {"decision": "allow"}
+        # agy 将空决策当作拒绝。原样放行，不改写工具参数。
+        result = {"decision": "allow"}
     elif event == "Stop":
         result = {"decision": "stop"}
     else:
