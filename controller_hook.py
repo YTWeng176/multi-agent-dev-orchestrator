@@ -129,7 +129,8 @@ def main():
     try:
         if event == "PreInvocation":
             controller_notifications.initialize(payload)
-            storage_lifecycle.scheduled_maintenance()
+            if payload.get("invocationNum") == 0:
+                storage_lifecycle.scheduled_maintenance()
         elif event == "Stop":
             controller_notifications.collect(payload)
         elif event == "PreToolUse" and result.get("decision") == "allow":

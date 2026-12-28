@@ -76,7 +76,8 @@ def main():
                 directory = STATE_DIR / "claude-controllers"
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
                 (directory / sid).touch(mode=0o600)
-            storage_lifecycle.scheduled_maintenance()
+            if event == "SessionStart":
+                storage_lifecycle.scheduled_maintenance()
         except Exception:
             pass
     elif event == 'Stop':

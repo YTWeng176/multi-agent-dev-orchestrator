@@ -244,15 +244,19 @@ def open_log(path):
         encoding="utf-8", errors="replace")
 
 
+def maintenance_due(marker, root):
+    try:
+        return time.time() - marker.stat().st_mtime >= maintenance_interval(root)
+    except FileNotFoundError:
+        return True
+
+
 def scheduled_maintenance():
     if not policy()["automatic"]:
         return
     marker = STATE_DIR / "storage-maintenance.json"
-    try:
-        if time.time() - marker.stat().st_mtime < maintenance_interval(STATE_DIR):
-            return
-    except FileNotFoundError:
-        pass
+    if not maintenance_due(marker, STATE_DIR):
+        return
     subprocess.Popen([sys.executable, str(SOURCE / "dev-agents"), "storage", "--apply", "--scheduled"],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)

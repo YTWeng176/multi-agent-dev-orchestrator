@@ -2141,6 +2141,21 @@ time.sleep(0.7)
                                                      "--mark-read"))), 1)
             self.assertEqual(len(notifications.inbox(20, unread=True)), 2)
 
+    def test_maintenance_only_on_controller_start(self):
+        import controller_hook, claude_controller_hook
+        from unittest.mock import patch
+        import io
+        for module, events in [
+            (controller_hook, [{"hookEventName":"PreInvocation", "invocationNum":n} for n in (0, 1, 2)]),
+            (claude_controller_hook, [{"hook_event_name":event} for event in ("SessionStart", "UserPromptSubmit")]),
+        ]:
+            with patch.object(module.storage_lifecycle, "scheduled_maintenance") as launch, patch.object(
+                    controller_hook, "task_snapshot", return_value=[]), patch("sys.stdout", new=io.StringIO()):
+                for event in events:
+                    with patch("sys.stdin", new=io.StringIO(json.dumps(event))):
+                        module.main()
+                launch.assert_called_once()
+
     def test_storage_archives_read_only_snapshot_and_restores_session_and_evidence(self):
         from datetime import datetime, timedelta, timezone
         plan = self.prepare("ANALYSIS\n只读结论", "--analysis-only")
