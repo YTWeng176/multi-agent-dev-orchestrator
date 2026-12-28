@@ -173,9 +173,11 @@ def detached_result(folder, state):
             status = state.get("handoff_status") or state.get("review_verdict") or state["status"]
             if state["status"] != "done":
                 status = state["status"]
+            kind = ("question" if status == "NEEDS_INPUT" else "failed" if state["status"] != "done"
+                    else "stage" if status in {"NEEDS_REVIEW", "UNCLASSIFIED"} else "task")
             body = f'{state["name"]}（{state["id"]}）第 {state["round"]} 轮回执 {status}，请核对后续步骤。'
             with database() as connection:
-                added = remember(connection, conversation, [(key, timestamp(), "task", body)])
+                added = remember(connection, conversation, [(key, timestamp(), kind, body)])
         send_desktop(added, detached=True)
     except (OSError, sqlite3.Error) as exc:
         print(f"离线回执通知失败：{type(exc).__name__}", file=sys.stderr)
@@ -232,7 +234,8 @@ def send_desktop(messages, *, detached=False, claude_session=None):
     if not messages or not SETTINGS.get("desktop_notifications", True):
         return
     kind, body = messages[-1]
-    title = "开发总管 · 待确认" if kind == "question" else "开发总管 · 新消息"
+    label = {"question": "待确认", "failed": "任务异常", "task": "任务完成", "stage": "阶段结果"}.get(kind, "新消息")
+    title = "开发总管 · " + label
     preview = " ".join(body.split())[:150] if SETTINGS.get("notification_preview", True) else "请查看总管会话或消息记录"
     if len(messages) > 1:
         preview = f"{len(messages)} 条新消息 · {preview}"

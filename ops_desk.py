@@ -305,7 +305,21 @@ def evidence(alias, probe, *, launch=False, orca=False):
     return ROLE + "\n" + json.dumps(dict(alias=alias, probe=probe, **item, **result, measured_at=int(time.time())), ensure_ascii=False)
 
 
+def access_status(alias):
+    """仅查指定别名适用的本机入口，工作台出错不尝试普通 SSH。"""
+    file = CONFIG_DIR / "ops-desks.json"
+    desks = json.loads(file.read_text()) if file.is_file() else {}
+    if not isinstance(desks, dict):
+        raise ValueError("ops-desks.json 须为别名映射")
+    if alias in desks:
+        _, _, path = profile(alias)
+        return dict(alias=alias, route="ops", connected=bool(request(path, "ping")), probes=PROBES)
+    return dict(alias=alias, route="ssh",
+                connected=ssh_sessions.run(SETTINGS, STATE_DIR, "ssh-status", alias, []))
+
+
 def add_commands(sub):
+    sub.add_parser("access-status", help="查看已登记目标的首选入口和本机连接，不发起登录").add_argument("alias")
     cmd = sub.add_parser("ops-open", help="在当前独立终端登录并持有运维工作台")
     cmd.add_argument("alias")
     cmd.add_argument("--expected")
@@ -316,6 +330,9 @@ def add_commands(sub):
 
 
 def cli(args):
+    if args.command == "access-status":
+        print(json.dumps(access_status(args.alias)))
+        return 0
     if args.command == "ops-open":
         try:
             serve(args.alias, args.expected)

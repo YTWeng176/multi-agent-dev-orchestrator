@@ -46,6 +46,16 @@ class OpsTests(unittest.TestCase):
                 desk.evidence("unknown", "logs", launch=True)
             launch.assert_not_called()
 
+    def test_status_prefers_registered_desk_without_login(self):
+        with patch.object(desk.ssh_sessions, "open_terminal") as launch:
+            self.assertEqual(desk.access_status("lab")["route"], "ops")
+            self.config.write_text('{"lab": {}}')
+            with self.assertRaises(ValueError):
+                desk.access_status("lab")
+            self.config.unlink()
+            self.assertEqual(desk.access_status("lab"), dict(alias="lab", route="ssh", connected=False))
+            launch.assert_not_called()
+
     def test_duplicate_owner(self):
         path = self.root / "owner"
         with desk.lock(path):

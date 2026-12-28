@@ -35,7 +35,6 @@ def main():
     config["dev-agents-controller"] = {
         "PreInvocation": [handler],
         "PreToolUse": [{"matcher": "*", "hooks": [handler]}],
-        "PostInvocation": [handler],
         "Stop": [handler],
     }
     hooks.parent.mkdir(parents=True, exist_ok=True)

@@ -1574,37 +1574,26 @@ def run_with_recovery(job, folder, state):
                 history = transfer_context(job, folder) if folder != job else ""
             except (OSError, ValueError):
                 return outcome
-            path = archive_attempt(folder, state, outcome, attempt)
             original = session or state.get("session_id")
-            state.pop("session_id", None)
             expected_session = resume_session = None
-            update(job, state, backend=backup, host="local", quota_fallback={"backend": previous, "session_id": original},
-                   recovery={"attempt": attempt + 1, "reason": outcome["error"], "previous": path})
+            changes = dict(backend=backup, host="local", quota_fallback={"backend": previous, "session_id": original})
             recovery_note = "原负责人额度耗尽，你在同一工作区只读接手。本轮输入优先；历史材料仅供核对，证据不足请明确指出。\n" + history
         elif state.get("review_of") and (state["backend"] == "agy" or
                                        state["backend"] == "claude" and state.get("host") == "local"):
             reviewer = state["backend"]
-            reason = outcome.get("error", "方案评议失败")
-            path = archive_attempt(folder, state, outcome, attempt)
-            update(job, state, backend="codex", requested_reviewer=reviewer, read_only=True,
-                   worktree=str(ROOT / "worktrees" / state["id"]),
-                   recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            changes = dict(backend="codex", requested_reviewer=reviewer, read_only=True,
+                   worktree=str(ROOT / "worktrees" / state["id"]))
             recovery_note = f"本机 {reviewer} 未取得有效评议。你是独立只读备选审查人，请核对材料及仓库并给出结论与依据。"
         elif state["backend"] == "claude" and state.get("purpose") != "requirement" and state.get("read_only", True) and outcome.get("failure_kind") == "claude_tool_text":
-            reason = outcome["error"]
-            path = archive_attempt(folder, state, outcome, attempt)
-            update(job, state, recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            changes = {}
             recovery_note = "上一轮返回了未执行的工具调用。请直接根据正文作答；若材料不足，明确说明缺少的信息。"
         elif session and (outcome.get("failure_kind") == "no_tools" or
                           state.get("purpose") == "requirement" and outcome.get("failure_kind") in {"invalid_handoff", "claude_tool_text"} or
                           state["backend"] == "codex" and outcome.get("failure_kind") == "invalid_review"):
             # 无工具执行或仅只读的格式错误可安全续接原会话，无需重新派任务。
-            reason = outcome["error"]
-            path = archive_attempt(folder, state, outcome, attempt)
             resume_session = session
             expected_session = session
-            update(job, state, session_id=session,
-                   recovery={"attempt": attempt + 1, "reason": reason, "previous": path})
+            changes = dict(session_id=session)
             if state.get("purpose") == "requirement":
                 recovery_note = "仅修正上一份回执格式，首行只写 READY、ANALYSIS、NEEDS_INPUT 或 NEEDS_REVIEW 之一，换行提供完整正文，不写进度前言，不重复执行操作。"
             elif outcome["failure_kind"] == "no_tools":
@@ -1613,6 +1602,12 @@ def run_with_recovery(job, folder, state):
                 recovery_note = "上一轮评议缺少有效状态或依据。请按规定首行输出 AGREE 或 CHANGES_REQUIRED，后续写出实际核对的证据。"
         else:
             return outcome
+        # 所有后端在确定能继续后只归档一次，统一记录下一次尝试。
+        path = archive_attempt(folder, state, outcome, attempt)
+        if "quota_fallback" in changes:
+            state.pop("session_id", None)
+        update(job, state, **changes,
+               recovery={"attempt": attempt + 1, "reason": outcome.get("error") or "未取得有效回执", "previous": path})
 
 
 def worker(job, lease_fd):
@@ -2190,7 +2185,7 @@ def main():
     internal.add_argument("id")
     internal.add_argument("lease_fd", type=int)
     args = parser.parse_args()
-    if args.command in ("ops-open", "ops-status", "ops-query"):
+    if args.command in ("ops-open", "ops-status", "ops-query", "access-status"):
         return ops_desk.cli(args)
     if args.command == "ssh-targets":
         show(sorted(ssh_sessions.targets(SETTINGS, ROOT)))
