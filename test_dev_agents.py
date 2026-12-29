@@ -2052,7 +2052,7 @@ time.sleep(0.7)
         before = state.read_bytes()
         attempt = self.invoke("resume", plan["id"], "--ssh-ready", "unknown", "--text", "继续")
         self.assertNotEqual(attempt.returncode, 0)
-        self.assertIn("未登记", attempt.stderr)
+        self.assertIn("省略 --ssh-ready", attempt.stderr)
         self.assertEqual(state.read_bytes(), before)
 
     def test_controller_interaction_rules_reinjected_for_both_backends(self):
@@ -2516,6 +2516,7 @@ class OrcaHubTests(unittest.TestCase):
             cmd, body = json.loads(self.invoke(*args))
             self.assertIn(agent, cmd)
             self.assertIn("SSH_WAIT", body)
+            self.assertIn("本机 OpenSSH", body)
             self.assertIn("demo", body)
             self.assertNotIn("example.invalid", body)
             self.assertEqual(self.invoke(*args, "--ssh-ready", "missing", success=False), "")

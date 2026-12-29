@@ -2157,7 +2157,7 @@ def main():
     sub.add_parser("tty", help="为非敏感交互提供独立终端").add_argument("argv", nargs=argparse.REMAINDER)
     for name, help_text in (("ssh-ready", "检查 SSH，必要时打开本人终端并等待"),
                             ("ssh-login", "本机登录 SSH 并保留主连接"), ("ssh-logout", "关闭 SSH 主连接"),
-                            ("ssh", "复用已登录的 SSH 主连接")):
+                            ("ssh", "使用本机 SSH 配置或复用堡垒机主连接")):
         ssh_parser = sub.add_parser(name, help=help_text)
         ssh_parser.add_argument("alias")
         if name == "ssh-login":
@@ -2165,7 +2165,7 @@ def main():
         if name == "ssh":
             ssh_parser.add_argument("remote", nargs=argparse.REMAINDER)
     ops_desk.add_commands(sub)
-    sub.add_parser("ssh-targets", help="仅列出本机登记的 SSH 别名")
+    sub.add_parser("ssh-targets", help="仅列专用堡垒机，普通 SSH 直接使用本机配置")
     sub.add_parser("doctor", help="检查本机 CLI 与保存位置")
     sub.add_parser("rules", help="读取当前总管角色和验收规则")
     notifications = sub.add_parser("notifications", help="查看总管的本机消息记录")

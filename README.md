@@ -168,7 +168,9 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 
 普通非敏感交互可以用 `dev-agents tty /usr/bin/tty`。macOS 和 Linux 需要系统的 script 工具。它为子进程分配伪终端，保持原沙箱，任务输出仍进入日志。禁止通过此入口提交密码、令牌或验证码。macOS 上 Claude 只读沙箱会拦截本地 openpty，需本地伪终端时用只读 Codex 补证。SSH 菜单使用远端终端，无需本地 tty 包装。
 
-登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
+普通 SSH 直接使用本机 `ssh 目标`，沿用 OpenSSH 的别名、密钥和跳板配置。`dev-agents ssh 目标 命令` 以 BatchMode 调用本机 SSH。`ssh-targets` 仅列出专用堡垒机，普通目标无需登记或加 `--ssh-ready`。主连接未建立不代表普通 SSH 不可用。
+
+专用堡垒机和交互工具的登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
 
 ```json
 {
@@ -180,7 +182,7 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 - 用户 → `dev-agents auth-login github` → 工具原生登录 → 通知总管续接原任务。命令只接受预先登记的固定参数和绝对路径，由用户审查并维护。调度器不捕获登录输入输出。登录状态由工具管理，确认其使用系统凭据存储，注意工具自身的明文回退策略。
 - macOS 已授权的只读调查可用 `dev-agents prepare "日志核对" --analysis-only --ssh-ready office --repo 项目路径 --text "核对已授权的只读日志" --wait`。同样适用于 start 和 `dev-agents resume 原ID --ssh-ready office --text "继续原只读取证" --wait`。Orca-Hub 的 worker 也可加 `--ssh-ready office`。Orca 会话中普通 dev-agents 命令缺连接时只回报 SSH_WAIT。已有 Orca Worker 由总管先执行 `./orca-hub ssh-ready office`，成功后由总管通过原 dispatch 续接。
 - ssh-ready 仅检查主连接，不向堡垒机发送测试命令。缺少连接时 macOS 用“终端”打开独立登录窗口，仅在该窗口认证。原调用等待最多 5 分钟，不持有任务锁；同目标并发等待共用一次登录。成功后继续原调用，无驻留监听或历史任务扫描。取消、失败或超时后不自动派发，不重试远端操作；超时请关闭残留登录窗口。主连接有效不保证菜单目标可用。无 GUI 或非 macOS 按以下手动方式登录。Agent 不接收密码和验证码，远程顾问不直接使用本机连接。
-- 用户 → `dev-agents ssh-login office` → SSH 主连接 → 原任务用 `dev-agents ssh office hostname`，菜单模式省略远端命令。先通过可信渠道核对主机指纹并登记到 known_hosts，配置目录下的 ssh_known_hosts 可替代用户文件。忽略用户 SSH 配置。macOS 可选 `--keychain` 使用系统 SSH 的私钥口令管理，不保存堡垒机账号密码或验证码。
+- 用户 → `dev-agents ssh-login office` → SSH 主连接 → 原任务用 `dev-agents ssh office hostname`，菜单模式省略远端命令。先通过可信渠道核对主机指纹并登记到 known_hosts，配置目录下的 ssh_known_hosts 可替代用户文件。仅这些专用堡垒机忽略用户 SSH 配置。macOS 可选 `--keychain` 使用系统 SSH 的私钥口令管理，不保存堡垒机账号密码或验证码。
 - 主连接空闲 30 分钟自动退出，可用 `dev-agents ssh-logout office` 主动关闭。失效后任务不会自动重新认证。服务端需支持连接复用。套接字按本机用户和目标隔离，同用户下的进程可共享，不能隔离不同任务。仅使用已授权的最小权限账号，本机只读沙箱不限制远端写入。不要将凭据放进配置、命令参数或聊天。终端检查用于防误操作，不能抵御同用户恶意进程。
 
 ## Orca 专属总管（可选）
