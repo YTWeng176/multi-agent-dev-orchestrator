@@ -407,42 +407,6 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(first.returncode, 7, first.stderr)
         self.assertEqual(self.invoke("run-heavy", "--", "/usr/bin/true").returncode, 0)
 
-    def test_git_archive_waits_and_cancellation_releases_resource(self):
-        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
-        env = environment(self.state, settings, self.env)
-        marker = self.root / "admitted"
-        holder = subprocess.Popen([sys.executable, str(SCRIPT.with_name("resource_gate.py")),
-                                   sys.executable, "-c", f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(60)"],
-                                  env=env, cwd=self.repo, start_new_session=True)
-        archive = None
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not marker.exists():
-                time.sleep(0.05)
-            self.assertTrue(marker.exists())
-            plain = subprocess.run(["git", "--version"], env=env, cwd=self.repo, capture_output=True, timeout=5)
-            self.assertEqual(plain.returncode, 0)
-            waiting_log = self.root / "git-waiting.log"
-            with waiting_log.open("wb") as errors:
-                archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
-                                           cwd=self.repo, stdout=subprocess.PIPE, stderr=errors,
-                                           start_new_session=True)
-                deadline = time.monotonic() + 10
-                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
-                self.assertIsNone(archive.poll())
-                os.killpg(holder.pid, signal.SIGTERM)
-                holder.wait(timeout=5)
-                output, _ = archive.communicate(timeout=15)
-                self.assertEqual(archive.returncode, 0, waiting_log.read_text())
-                self.assertTrue(output)
-        finally:
-            for proc in (holder, archive):
-                if proc is not None and proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=5)
-
     def test_streaming_archive_pipeline_completes_with_one_slot(self):
         settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
         env = environment(self.state, settings, self.env)
@@ -470,7 +434,7 @@ class DevAgentsTest(unittest.TestCase):
                         proc.communicate(timeout=5)
                 (output / source.name).unlink()
 
-    def test_archive_from_redirected_regular_file_still_waits(self):
+    def test_git_archive_runs_while_tar_from_regular_file_waits(self):
         settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
         env = environment(self.state, settings, self.env)
         source = self.repo / "input.txt"
@@ -499,6 +463,10 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
                 self.assertIsNone(extract.poll())
                 self.assertFalse((output / source.name).exists())
+                result = subprocess.run(["git", "-C", str(self.repo), "archive", "HEAD"],
+                                        env=env, capture_output=True, timeout=5, check=True)
+                self.assertTrue(result.stdout)
+                self.assertIsNone(holder.poll())
                 holder.kill()
                 holder.wait(timeout=5)
                 extract.communicate(timeout=15)
@@ -658,7 +626,7 @@ class DevAgentsTest(unittest.TestCase):
         light_code = f'require("node:fs").appendFileSync({json.dumps(str(log))}, {json.dumps("light" + chr(10))})'
         self.fake("codex", f"""
             import json, pathlib, subprocess, sys
-            label = sys.stdin.read().splitlines()[0]
+            label = next(line.strip() for line in sys.stdin if line.strip() in ('first', 'second', 'light'))
             if label == 'light':
                 subprocess.run([{node!r}, '-e', {light_code!r}], check=True)
             else:

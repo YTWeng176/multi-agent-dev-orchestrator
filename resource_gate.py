@@ -49,7 +49,7 @@ def environment(state_dir, settings, base=None):
     shim = str(SOURCE / "resource_shims")
     path = os.pathsep.join(p for p in env.get("PATH", os.defpath).split(os.pathsep) if p != shim)
     if not config["enabled"]:
-        for key in ("DEV_AGENTS_RESOURCE_ROOT", "DEV_AGENTS_RESOURCE_LIMITS", "DEV_AGENTS_RESOURCE_PYTHON", "DEV_AGENTS_RESOURCE_RUNNER", "DEV_AGENTS_REAL_GIT", OWNER):
+        for key in ("DEV_AGENTS_RESOURCE_ROOT", "DEV_AGENTS_RESOURCE_LIMITS", "DEV_AGENTS_RESOURCE_PYTHON", "DEV_AGENTS_RESOURCE_RUNNER", OWNER):
             env.pop(key, None)
         if "NODE_OPTIONS" in env:
             env["NODE_OPTIONS"] = env["NODE_OPTIONS"].replace(preload, "").strip()
@@ -69,7 +69,6 @@ def environment(state_dir, settings, base=None):
     options = env.get("NODE_OPTIONS", "")
     if preload not in options:
         env["NODE_OPTIONS"] = (options + " " + preload).strip()
-    env["DEV_AGENTS_REAL_GIT"] = shutil.which("git", path=path) or "/usr/bin/git"
     env["PATH"] = shim + os.pathsep + path
     return env
 

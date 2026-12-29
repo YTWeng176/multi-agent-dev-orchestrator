@@ -113,7 +113,7 @@ Claude 总管通过 `claude attach` 重连后，新消息和待确认通知跟�
 
 三种本机 Worker 使用同一套资源环境。Claude 实施命令与进程共用一次 PATH 计算；Node 帮助、版本和 watch 参数在解析入口路径前跳过。Orca 原生 Worker 不额外注入代理。
 
-Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。Git archive、tar、zip 的 PATH 入口也纳入调度。轻量命令照常执行，无需修改业务仓库脚本。启用调度时，仅 dev-agents 派发的 Codex 采用非登录工具 shell，继承任务启动环境，避免 macOS 登录配置重排 PATH 后绕过 shim；关闭调度时恢复原有 Codex 参数。
+Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。tar、zip 的 PATH 入口也纳入调度。`git archive` 直接使用本机 Git，不占重型任务名额。轻量命令照常执行，无需修改业务仓库脚本。启用调度时，仅 dev-agents 派发的 Codex 采用非登录工具 shell，继承任务启动环境，避免 macOS 登录配置重排 PATH 后绕过 shim；关闭调度时恢复原有 Codex 参数。
 
 默认重型任务上限为 2。系统压力正常且估算可用内存不少于 7 GiB、磁盘不少于 15 GiB 时允许 2 个任务，否则最多 1 个。内存低于 3 GiB、磁盘低于 8 GiB 或系统报告严重内存压力时，暂缓启动新重型任务。正在运行的命令继续执行，资源不足时等待并定期在 stderr 打印原因，释放名额后自动继续。同一个重型命令启动的子进程复用该名额，避免 npm 脚本内部再次排队。读取实际管道标准输入的流式归档消费者直接执行，让占有名额的生产者可继续写入；从普通文件重定向的归档仍进入资源队列。若管道生产端不受调度，使用 `run-heavy -- sh -c ...` 将整条管道接入。自动识别的 Node CLI 保留原进程 PID，名额随该进程退出释放。`dev-agents doctor` 可查看配置、资源快照和当前允许的并发数。
 
