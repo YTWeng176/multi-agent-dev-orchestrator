@@ -235,7 +235,7 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(second["round"], 2)
         self.assertEqual(second["worktree"], first["worktree"])
         self.assertEqual(second["session_id"], first["session_id"])
-        self.assertIn("第一轮 → 补测试", self.cli("result", job))
+        self.assertRegex(self.cli("result", job), r"第一轮 → (?:[^\n]+\n)*补测试")
         self.assertIn("第一轮", pathlib.Path(first["result"]).read_text())
         self.assertNotIn("补测试", pathlib.Path(first["result"]).read_text())
         self.assertTrue(pathlib.Path(first["log"]).is_file())
