@@ -1909,14 +1909,15 @@ def historical_merged_pr(repo, head, branch, cache, targets):
 def idle_implementation_proof(state, cache):
     repo, worktree = Path(state["repo"]), Path(state["worktree"])
     check_worktree(repo, worktree)
-    if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True) != state.get("branch"):
+    branch = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
+    if not branch:
         raise ValueError("原工作区分支已变更")
     if git(worktree, "status", "--porcelain=v1", "--untracked-files=normal"):
         raise ValueError("存在未提交修改或未跟踪文件")
     head = git(worktree, "rev-parse", "HEAD")
-    if head == state.get("base_commit"):
+    if head == state.get("base_commit") and branch == state.get("branch"):
         return True, None
-    return False, historical_merged_pr(str(repo), head, state["branch"], cache,
+    return False, historical_merged_pr(str(repo), head, branch, cache,
                                        historical_target_branches(repo, state))
 
 
@@ -1939,10 +1940,20 @@ def maintenance(args):
             write_state(marker, {"started_at": timestamp()})
         low_disk = storage.low_disk(ROOT)
         snapshot_hours = min(config["snapshot_hours"], config["low_disk_snapshot_hours"]) if low_disk else config["snapshot_hours"]
-        report = {"apply": args.apply, "policy": config, "low_disk": low_disk, "effective_snapshot_hours": snapshot_hours, "archive_candidates": [], "archived": [],
+        closed_hours = 1 if low_disk else config["closed_hours"]
+        report = {"apply": args.apply, "policy": config, "low_disk": low_disk,
+                  "effective_snapshot_hours": snapshot_hours, "effective_closed_hours": closed_hours,
+                  "archive_candidates": [], "archived": [], "dirty_worktrees": [],
                   "historical_merge_candidates": [], "unchanged_base_candidates": [],
                   "newly_closed": [], "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
         reasons = Counter()
+
+        def skip(error):
+            reason = str(error).split("：", 1)[0]
+            reasons[reason] += 1
+            if reason == "存在未提交修改或未跟踪文件":
+                report["dirty_worktrees"].append(state["id"])
+
         records = storage_records()
         merged_cache = {}
         groups = {}
@@ -2010,33 +2021,33 @@ def maintenance(args):
                                     state["delivery_closed"] = closed
                                     write_state(job / "state.json", state)
                         if closed:
-                            if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
+                            if storage.age_hours(closed.get("closed_at")) < closed_hours:
                                 reasons["已交付工作区仍在保留期"] += 1
                                 continue
                         else:
-                            if idle < config["closed_hours"]:
+                            if idle < closed_hours:
                                 reasons["实施工作区仍在保留期"] += 1
                                 continue
                             try:
                                 unchanged_base, historical_pr = idle_implementation_proof(state, merged_cache)
                             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                                reasons[str(error).split("：", 1)[0]] += 1
+                                skip(error)
                                 continue
-                            if historical_pr and storage.age_hours(historical_pr["mergedAt"]) < config["closed_hours"]:
+                            if historical_pr and storage.age_hours(historical_pr["mergedAt"]) < closed_hours:
                                 reasons["已合并工作区仍在保留期"] += 1
                                 continue
                             if not unchanged_base and not historical_pr:
                                 reasons["无已合并 PR 或原始基线证明"] += 1
                                 continue
                         restored = (state.get("worktree_archive") or {}).get("restored_at")
-                        if restored and storage.age_hours(restored) < config["closed_hours"]:
+                        if restored and storage.age_hours(restored) < closed_hours:
                             reasons["刚恢复的实施工作区仍在保留期"] += 1
                             continue
                     try:
                         details = storage.archive_details(ROOT, state, git, check_worktree,
                                                           merged_pr=historical_pr, unchanged_base=unchanged_base)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
-                        reasons[str(error).split("：", 1)[0]] += 1
+                        skip(error)
                         continue
                     report["archive_candidates"].append(state["id"])
                     if historical_pr:

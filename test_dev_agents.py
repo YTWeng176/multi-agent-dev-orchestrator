@@ -2185,13 +2185,15 @@ time.sleep(0.7)
         for task in (merged, unchanged, dirty, unmerged):
             task["updated_at"] = age
             pathlib.Path(task["run_dir"], "state.json").write_text(json.dumps(task))
-        pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": merged["branch"],
+        subprocess.run([GIT, "-C", merged["worktree"], "branch", "-m", "fix/actual"], check=True)
+        pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": "fix/actual",
               "headRefOid": head, "baseRefName": "main", "url": "https://github.com/example/project/pull/42"}
         other_head = subprocess.check_output([GIT, "-C", unmerged["worktree"], "rev-parse", "HEAD"], text=True).strip()
         wrong_target = dict(pr, number=43, headRefName=unmerged["branch"], headRefOid=other_head,
                             baseRefName="temporary-stack", url="https://github.com/example/project/pull/43")
-        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == {merged['branch']!r} else [{wrong_target!r}]))\n")
+        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == 'fix/actual' else [{wrong_target!r}]))\n")
         preview = json.loads(self.cli("storage"))
+        self.assertEqual(preview["dirty_worktrees"], [dirty["id"]])
         self.assertEqual(set(preview["historical_merge_candidates"]), {merged["id"]})
         self.assertEqual(set(preview["unchanged_base_candidates"]), {unchanged["id"]})
         self.assertEqual(set(preview["archive_candidates"]), {merged["id"], unchanged["id"]})
@@ -2201,6 +2203,7 @@ time.sleep(0.7)
         self.assertTrue(pathlib.Path(unmerged["worktree"]).is_dir())
         state = json.loads(pathlib.Path(merged["run_dir"], "state.json").read_text())
         self.assertNotIn("delivery_closed", state)
+        self.assertEqual(state["branch"], "fix/actual")
         self.assertEqual(state["worktree_archive"]["merged_pr"]["url"], pr["url"])
         state = json.loads(pathlib.Path(unchanged["run_dir"], "state.json").read_text())
         self.assertTrue(state["worktree_archive"]["unchanged_base"])
@@ -2214,18 +2217,28 @@ time.sleep(0.7)
         self.assertEqual(module["git"](restored, "rev-parse", "HEAD"), unchanged["base_commit"])
         self.assertEqual(module["git"](restored, "symbolic-ref", "--short", "HEAD"), unchanged["branch"])
 
-    def test_storage_low_disk_shortens_only_read_only_snapshot_retention(self):
+    def test_storage_low_disk_retention(self):
         from datetime import datetime, timedelta, timezone
         config_path = self.config / "settings.json"
         config = json.loads(config_path.read_text())
-        config["storage_retention"].update(low_disk_gib=1000000, low_disk_snapshot_hours=2, snapshot_hours=24)
+        config["storage_retention"].update(low_disk_gib=1000000)
         config_path.write_text(json.dumps(config))
         plan = self.prepare("ANALYSIS\n只读结果", "--analysis-only")
-        plan["updated_at"] = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        now = datetime.now(timezone.utc)
+        task = self.start("原基线", "检查", "--wait")
+        pathlib.Path(task["worktree"], "worker.txt").unlink()
+        task["updated_at"] = plan["updated_at"] = (now - timedelta(minutes=40)).isoformat()
+        path = pathlib.Path(task["run_dir"], "state.json")
+        path.write_text(json.dumps(task))
         pathlib.Path(plan["run_dir"], "state.json").write_text(json.dumps(plan))
         preview = json.loads(self.cli("storage"))
         self.assertTrue(preview["low_disk"])
-        self.assertEqual(preview["effective_snapshot_hours"], 2)
+        self.assertEqual(preview["effective_snapshot_hours"], 0.5)
+        self.assertEqual(preview["effective_closed_hours"], 1)
+        self.assertNotIn(task["id"], preview["archive_candidates"])
+        task["updated_at"] = (now - timedelta(minutes=65)).isoformat()
+        path.write_text(json.dumps(task))
+        self.assertIn(task["id"], json.loads(self.cli("storage"))["archive_candidates"])
         self.assertIn(plan["id"], preview["archive_candidates"])
 
     def test_storage_requires_merged_delivery_for_writable_worktree(self):
@@ -2283,6 +2296,10 @@ time.sleep(0.7)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(contents)
         (worktree / "logs/link").symlink_to("../.artifacts/验收记录.txt")
+        stale = dict(first, branch="old")
+        with self.assertRaisesRegex(ValueError, "分支已变更"):
+            storage.archive_details(self.state, stale, module["git"], module["check_worktree"],
+                                    dict(info, headRefName="different", headRefOid=head))
         (worktree / "untracked.txt").write_text("用户未提交文件")
         with self.assertRaisesRegex(ValueError, "未跟踪"):
             storage.archive_details(self.state, first, module["git"], module["check_worktree"], info)

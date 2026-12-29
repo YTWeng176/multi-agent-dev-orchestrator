@@ -21,8 +21,8 @@ def policy():
         "closed_hours": max(1, int(configured.get("closed_hours", 24))),
         "log_days": max(1, int(configured.get("log_days", 7))),
         "notification_days": max(1, int(configured.get("notification_days", 30))),
-        "low_disk_gib": max(1, int(configured.get("low_disk_gib", 20))),
-        "low_disk_snapshot_hours": max(1, int(configured.get("low_disk_snapshot_hours", 2))),
+        "low_disk_gib": max(1, int(configured.get("low_disk_gib", 30))),
+        "low_disk_snapshot_hours": max(0.5, float(configured.get("low_disk_snapshot_hours", 0.5))),
     }
 
 
@@ -34,7 +34,7 @@ def low_disk(root):
 
 
 def maintenance_interval(root):
-    return 3600 if low_disk(root) else 86400
+    return 900 if low_disk(root) else 86400
 
 
 def age_hours(value):
@@ -103,7 +103,8 @@ def archive_details(root, state, git, check_worktree, merged_pr=None, unchanged_
         closed = state.get("delivery_closed") or {}
         if not verified_merge and not unchanged_base and (closed.get("head") != head or closed.get("round") != state.get("round", 1)):
             raise ValueError("没有当前候选的交付闭环记录")
-        if branch != state.get("branch"):
+        if branch != state.get("branch") and not (
+                branch and verified_merge and merged_pr["headRefName"] == branch and merged_head == head):
             raise ValueError("原工作区分支已变更")
     paths = ignored_entries(worktree, git)
     preserve = paths == [".artifacts"] and (worktree / ".artifacts").is_dir() and not (worktree / ".artifacts").is_symlink()
@@ -151,6 +152,8 @@ def archive_worktree(job, state, details, git, save):
         raise ValueError("历史验收目录已存在，请先核对")
     git(repo, "update-ref", details["ref"], details["head"])
     record = dict(details, archived_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
+    if not state["read_only"]:
+        state["branch"] = details["branch"]
     state["worktree_archive"] = record
     save(job / "state.json", state)
     try:
