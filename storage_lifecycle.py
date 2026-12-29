@@ -152,8 +152,6 @@ def archive_worktree(job, state, details, git, save):
         raise ValueError("历史验收目录已存在，请先核对")
     git(repo, "update-ref", details["ref"], details["head"])
     record = dict(details, archived_at=dt.datetime.now().astimezone().isoformat(timespec="seconds"))
-    if not state["read_only"]:
-        state["branch"] = details["branch"]
     state["worktree_archive"] = record
     save(job / "state.json", state)
     try:

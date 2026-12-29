@@ -1760,7 +1760,8 @@ time.sleep(0.7)
         plan = self.prepare("按已确认的范围修改")
         impl = json.loads(self.cli("implement", plan["id"], "--wait"))
         self.assertEqual((pathlib.Path(impl["run_dir"]) / "task.md").read_text(), "按已确认的范围修改")
-        for answer in ("ANALYSIS\n只作说明", "进度\nNEEDS_INPUT\n待确认", "进度\nNEEDS_REVIEW\n待评议"):
+        for answer in ("ANALYSIS\n只作说明", "进度\nNEEDS_INPUT\n待确认", "进度\nNEEDS_REVIEW\n待评议",
+                       "NEEDS_INPUT：待决定", "**NEEDS_INPUT**\n待确认", "## NEEDS_REVIEW\n请评议"):
             with self.subTest(answer=answer):
                 blocked = self.prepare(answer)
                 self.assertNotEqual(self.invoke("implement", blocked["id"]).returncode, 0)
@@ -2203,7 +2204,11 @@ time.sleep(0.7)
         self.assertTrue(pathlib.Path(unmerged["worktree"]).is_dir())
         state = json.loads(pathlib.Path(merged["run_dir"], "state.json").read_text())
         self.assertNotIn("delivery_closed", state)
-        self.assertEqual(state["branch"], "fix/actual")
+        self.assertEqual(state["branch"], merged["branch"])
+        self.assertEqual(state["worktree_archive"]["branch"], "fix/actual")
+        denied = self.invoke("resume", merged["id"], "--text", "继续原任务", "--wait")
+        self.assertIn("原工作区分支已变更", denied.stderr)
+        self.assertTrue(pathlib.Path(merged["worktree"]).is_dir())
         self.assertEqual(state["worktree_archive"]["merged_pr"]["url"], pr["url"])
         state = json.loads(pathlib.Path(unchanged["run_dir"], "state.json").read_text())
         self.assertTrue(state["worktree_archive"]["unchanged_base"])

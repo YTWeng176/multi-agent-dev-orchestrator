@@ -585,7 +585,7 @@ def ready_plan(plan_job):
             brief = brief.partition("\n")[2]
             if not brief.strip():
                 raise ValueError("任务书为空")
-        elif any(line.strip() in {"NEEDS_INPUT", "NEEDS_REVIEW", "ANALYSIS"} for line in brief.splitlines()):
+        elif re.search(r"(?m)^[ \t#*`]*(?:NEEDS_INPUT|NEEDS_REVIEW|ANALYSIS)[*` \t]*(?:[:：]|$)", brief):
             raise ValueError("回执含待处理状态，请先核对原负责人回执")
         yield plan, owner_session, result_path, brief
 
@@ -1876,7 +1876,7 @@ def historical_target_branches(repo, state):
     return targets
 
 
-def historical_merged_pr(repo, head, branch, cache, targets):
+def historical_merged_pr(repo, head, branch, cache, targets, *, changed_branch=False):
     if not targets:
         return None
     if repo not in cache:
@@ -1890,13 +1890,16 @@ def historical_merged_pr(repo, head, branch, cache, targets):
         raise ValueError(str(value))
     slug, prs = value
     prs = [pr for pr in prs if pr["baseRefName"] in targets]
-    exact = next((pr for pr in prs if pr["headRefOid"] == head), None)
+    exact = next((pr for pr in prs if pr["headRefOid"] == head
+                  and (not changed_branch or pr["headRefName"] == branch)), None)
     if exact:
         return exact
     candidates = [pr for pr in prs if pr["headRefName"] == branch]
-    if not candidates and branch:
+    if branch and (changed_branch or not candidates):
         candidates = [pr for pr in query_merged_prs(slug, branch)
                       if pr["headRefName"] == branch and pr["baseRefName"] in targets]
+    if changed_branch:
+        return next((pr for pr in candidates if pr["headRefOid"] == head), None)
     for pr in candidates:
         try:
             if git(repo, "merge-base", head, pr["headRefOid"], missing_ok=True) == head:
@@ -1918,7 +1921,7 @@ def idle_implementation_proof(state, cache):
     if head == state.get("base_commit") and branch == state.get("branch"):
         return True, None
     return False, historical_merged_pr(str(repo), head, branch, cache,
-                                       historical_target_branches(repo, state))
+                                       historical_target_branches(repo, state), changed_branch=branch != state.get("branch"))
 
 
 def maintenance(args):
