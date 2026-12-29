@@ -109,9 +109,11 @@ def wait_for_login(path, alias, active, worker):
 
 
 def guidance(settings, root):
+    direct = ("已授权的普通 SSH 直接用 ssh <目标>，沿用本机 OpenSSH 配置，无需登记或 --ssh-ready。"
+              "ssh-targets 只列专用堡垒机，不能据此跳过验收。遵守项目权限和环境限制。")
     aliases = optional(targets, settings, root)
     if not aliases:
-        return ""
+        return direct
     cli = shlex.quote(str(Path(__file__).resolve().with_name("dev-agents")))
     try:
         desks = json.loads((CONFIG_DIR / "ops-desks.json").read_text())
@@ -122,7 +124,7 @@ def guidance(settings, root):
     if registered:
         prefix = (f"仅对常驻工作台别名 {', '.join(registered)} 的状态、日志统计和身份查询优先回报 OPS_REQUEST 别名 指标，"
                   "由总管安排运维角色，不从业务 Worker 另开 SSH 或自动重试。其他 SSH 任务按下列规则。")
-    return (prefix + f"已登记 SSH 别名：{', '.join(aliases)}。仅在已授权且目标匹配的只读取证任务中，"
+    return (direct + prefix + f"专用堡垒机别名：{', '.join(aliases)}。仅这些别名的授权只读取证，"
             f"实际执行 {cli} ssh <别名> [只读远端命令]，菜单模式不带命令。"
             "核对脱敏结果，不只交命令。无主连接时向总管报告 SSH_WAIT <别名> 和未完成步骤，"
             "不自行认证或重放结果不明的操作，不索取或输出凭据。")
@@ -131,7 +133,14 @@ def guidance(settings, root):
 def run(settings, root, action, alias, command, keychain=False, *, orca_coordinator=False):
     info = targets(settings, root).get(alias)
     if not info:
-        raise ValueError("未登记 SSH 别名，请检查本机 settings.json 的 ssh_targets")
+        if not alias or alias.startswith("-") or any(c.isspace() or not c.isprintable() for c in alias):
+            raise ValueError("SSH 目标无效")
+        if action == "ssh":
+            return subprocess.call(["/usr/bin/ssh", "-oBatchMode=yes", "--", alias, *command])
+        if action == "ssh-status":
+            return subprocess.call(["/usr/bin/ssh", "-O", "check", "--", alias],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+        raise ValueError("此命令仅用于专用堡垒机。普通 SSH 请直接使用本机 ssh，派发时省略 --ssh-ready")
     target, port, path = info
     directory = path.parent
     worker = worker_context(orca_coordinator)

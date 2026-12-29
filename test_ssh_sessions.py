@@ -9,6 +9,18 @@ import ssh_sessions as ssh
 class SessionTest(unittest.TestCase):
     settings = {"ssh_targets": {"demo": {"host": "example.invalid", "user": "reader"}}}
 
+    def test_native_ssh_uses_local_config(self):
+        for settings in ({}, self.settings):
+            self.assertIn("本机 OpenSSH", ssh.guidance(settings, "/tmp"))
+            with patch.object(ssh.subprocess, "call", return_value=7) as call:
+                self.assertEqual(ssh.run(settings, "/tmp", "ssh", "dev-wyt", ["id", "-un"]), 7)
+                call.assert_called_once_with(["/usr/bin/ssh", "-oBatchMode=yes", "--", "dev-wyt", "id", "-un"])
+                self.assertFalse(ssh.run(settings, "/tmp", "ssh-status", "dev-wyt", []))
+                self.assertIn("check", call.call_args.args[0])
+                for invalid in ("-V", "host\nother", ""):
+                    with self.assertRaises(ValueError):
+                        ssh.run(settings, "/tmp", "ssh", invalid, [])
+
     def test_secret_and_option_rejected(self):
         for extra in ({"password": "test"}, {"host": "-V"}, {"user": "a@b"}, {"port": True}):
             with self.assertRaises(ValueError):

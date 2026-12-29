@@ -235,7 +235,7 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(second["round"], 2)
         self.assertEqual(second["worktree"], first["worktree"])
         self.assertEqual(second["session_id"], first["session_id"])
-        self.assertIn("第一轮 → 补测试", self.cli("result", job))
+        self.assertRegex(self.cli("result", job), r"第一轮 → (?:[^\n]+\n)*补测试")
         self.assertIn("第一轮", pathlib.Path(first["result"]).read_text())
         self.assertNotIn("补测试", pathlib.Path(first["result"]).read_text())
         self.assertTrue(pathlib.Path(first["log"]).is_file())
@@ -407,42 +407,6 @@ class DevAgentsTest(unittest.TestCase):
         self.assertEqual(first.returncode, 7, first.stderr)
         self.assertEqual(self.invoke("run-heavy", "--", "/usr/bin/true").returncode, 0)
 
-    def test_git_archive_waits_and_cancellation_releases_resource(self):
-        settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
-        env = environment(self.state, settings, self.env)
-        marker = self.root / "admitted"
-        holder = subprocess.Popen([sys.executable, str(SCRIPT.with_name("resource_gate.py")),
-                                   sys.executable, "-c", f"import pathlib,time; pathlib.Path({str(marker)!r}).touch(); time.sleep(60)"],
-                                  env=env, cwd=self.repo, start_new_session=True)
-        archive = None
-        try:
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline and not marker.exists():
-                time.sleep(0.05)
-            self.assertTrue(marker.exists())
-            plain = subprocess.run(["git", "--version"], env=env, cwd=self.repo, capture_output=True, timeout=5)
-            self.assertEqual(plain.returncode, 0)
-            waiting_log = self.root / "git-waiting.log"
-            with waiting_log.open("wb") as errors:
-                archive = subprocess.Popen(["git", "-C", str(self.repo), "archive", "HEAD"], env=env,
-                                           cwd=self.repo, stdout=subprocess.PIPE, stderr=errors,
-                                           start_new_session=True)
-                deadline = time.monotonic() + 10
-                while "等待资源名额".encode() not in waiting_log.read_bytes() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
-                self.assertIsNone(archive.poll())
-                os.killpg(holder.pid, signal.SIGTERM)
-                holder.wait(timeout=5)
-                output, _ = archive.communicate(timeout=15)
-                self.assertEqual(archive.returncode, 0, waiting_log.read_text())
-                self.assertTrue(output)
-        finally:
-            for proc in (holder, archive):
-                if proc is not None and proc.poll() is None:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                    proc.wait(timeout=5)
-
     def test_streaming_archive_pipeline_completes_with_one_slot(self):
         settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
         env = environment(self.state, settings, self.env)
@@ -470,7 +434,7 @@ class DevAgentsTest(unittest.TestCase):
                         proc.communicate(timeout=5)
                 (output / source.name).unlink()
 
-    def test_archive_from_redirected_regular_file_still_waits(self):
+    def test_git_archive_runs_while_tar_from_regular_file_waits(self):
         settings = {"resource_limits": {"max_heavy_jobs": 1, "min_memory_gib": 0, "min_disk_gib": 0}}
         env = environment(self.state, settings, self.env)
         source = self.repo / "input.txt"
@@ -499,6 +463,10 @@ class DevAgentsTest(unittest.TestCase):
                 self.assertIn("等待资源名额".encode(), waiting_log.read_bytes())
                 self.assertIsNone(extract.poll())
                 self.assertFalse((output / source.name).exists())
+                result = subprocess.run(["git", "-C", str(self.repo), "archive", "HEAD"],
+                                        env=env, capture_output=True, timeout=5, check=True)
+                self.assertTrue(result.stdout)
+                self.assertIsNone(holder.poll())
                 holder.kill()
                 holder.wait(timeout=5)
                 extract.communicate(timeout=15)
@@ -658,7 +626,7 @@ class DevAgentsTest(unittest.TestCase):
         light_code = f'require("node:fs").appendFileSync({json.dumps(str(log))}, {json.dumps("light" + chr(10))})'
         self.fake("codex", f"""
             import json, pathlib, subprocess, sys
-            label = sys.stdin.read().splitlines()[0]
+            label = next(line.strip() for line in sys.stdin if line.strip() in ('first', 'second', 'light'))
             if label == 'light':
                 subprocess.run([{node!r}, '-e', {light_code!r}], check=True)
             else:
@@ -1788,11 +1756,23 @@ time.sleep(0.7)
         self.assertEqual(updated["handoff_status"], "NEEDS_REVIEW")
         self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
 
+    def test_controller_can_dispatch_plain_text_but_not_blocked_plans(self):
+        plan = self.prepare("按已确认的范围修改")
+        impl = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual((pathlib.Path(impl["run_dir"]) / "task.md").read_text(), "按已确认的范围修改")
+        for answer in ("ANALYSIS\n只作说明", "进度\nNEEDS_INPUT\n待确认", "进度\nNEEDS_REVIEW\n待评议",
+                       "NEEDS_INPUT：待决定", "**NEEDS_INPUT**\n待确认", "## NEEDS_REVIEW\n请评议"):
+            with self.subTest(answer=answer):
+                blocked = self.prepare(answer)
+                self.assertNotEqual(self.invoke("implement", blocked["id"]).returncode, 0)
+
     def test_unclassified_owner_and_invalid_empty_receipt(self):
-        plan = self.prepare("进度\nREADY\n缺少正式回执")
+        answer = "复核完成，交任务书。\n\nREADY\n\n发布评审评论"
+        plan = self.prepare(answer)
         self.assertEqual(plan["handoff_status"], "UNCLASSIFIED")
         self.assertNotIn("recovery", plan)
-        self.assertNotEqual(self.invoke("implement", plan["id"]).returncode, 0)
+        impl = json.loads(self.cli("implement", plan["id"], "--wait"))
+        self.assertEqual((pathlib.Path(impl["run_dir"]) / "task.md").read_text(), answer)
         self.cli("defer", plan["id"], "--text", "补充要求：补充第一批")
         original = (self.bins / "agy").read_text()
         self.fake("agy", """
@@ -2041,7 +2021,7 @@ time.sleep(0.7)
         before = state.read_bytes()
         attempt = self.invoke("resume", plan["id"], "--ssh-ready", "unknown", "--text", "继续")
         self.assertNotEqual(attempt.returncode, 0)
-        self.assertIn("未登记", attempt.stderr)
+        self.assertIn("省略 --ssh-ready", attempt.stderr)
         self.assertEqual(state.read_bytes(), before)
 
     def test_controller_interaction_rules_reinjected_for_both_backends(self):
@@ -2206,13 +2186,15 @@ time.sleep(0.7)
         for task in (merged, unchanged, dirty, unmerged):
             task["updated_at"] = age
             pathlib.Path(task["run_dir"], "state.json").write_text(json.dumps(task))
-        pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": merged["branch"],
+        subprocess.run([GIT, "-C", merged["worktree"], "branch", "-m", "fix/actual"], check=True)
+        pr = {"number": 42, "state": "MERGED", "mergedAt": age, "headRefName": "fix/actual",
               "headRefOid": head, "baseRefName": "main", "url": "https://github.com/example/project/pull/42"}
         other_head = subprocess.check_output([GIT, "-C", unmerged["worktree"], "rev-parse", "HEAD"], text=True).strip()
         wrong_target = dict(pr, number=43, headRefName=unmerged["branch"], headRefOid=other_head,
                             baseRefName="temporary-stack", url="https://github.com/example/project/pull/43")
-        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == {merged['branch']!r} else [{wrong_target!r}]))\n")
+        self.fake("gh", f"import json, sys\nassert sys.argv[1:3] == ['pr', 'list']\nbranch = sys.argv[sys.argv.index('--head') + 1] if '--head' in sys.argv else None\nprint(json.dumps([{pr!r}] if branch == 'fix/actual' else [{wrong_target!r}]))\n")
         preview = json.loads(self.cli("storage"))
+        self.assertEqual(preview["dirty_worktrees"], [dirty["id"]])
         self.assertEqual(set(preview["historical_merge_candidates"]), {merged["id"]})
         self.assertEqual(set(preview["unchanged_base_candidates"]), {unchanged["id"]})
         self.assertEqual(set(preview["archive_candidates"]), {merged["id"], unchanged["id"]})
@@ -2222,6 +2204,11 @@ time.sleep(0.7)
         self.assertTrue(pathlib.Path(unmerged["worktree"]).is_dir())
         state = json.loads(pathlib.Path(merged["run_dir"], "state.json").read_text())
         self.assertNotIn("delivery_closed", state)
+        self.assertEqual(state["branch"], merged["branch"])
+        self.assertEqual(state["worktree_archive"]["branch"], "fix/actual")
+        denied = self.invoke("resume", merged["id"], "--text", "继续原任务", "--wait")
+        self.assertIn("原工作区分支已变更", denied.stderr)
+        self.assertTrue(pathlib.Path(merged["worktree"]).is_dir())
         self.assertEqual(state["worktree_archive"]["merged_pr"]["url"], pr["url"])
         state = json.loads(pathlib.Path(unchanged["run_dir"], "state.json").read_text())
         self.assertTrue(state["worktree_archive"]["unchanged_base"])
@@ -2235,18 +2222,28 @@ time.sleep(0.7)
         self.assertEqual(module["git"](restored, "rev-parse", "HEAD"), unchanged["base_commit"])
         self.assertEqual(module["git"](restored, "symbolic-ref", "--short", "HEAD"), unchanged["branch"])
 
-    def test_storage_low_disk_shortens_only_read_only_snapshot_retention(self):
+    def test_storage_low_disk_retention(self):
         from datetime import datetime, timedelta, timezone
         config_path = self.config / "settings.json"
         config = json.loads(config_path.read_text())
-        config["storage_retention"].update(low_disk_gib=1000000, low_disk_snapshot_hours=2, snapshot_hours=24)
+        config["storage_retention"].update(low_disk_gib=1000000)
         config_path.write_text(json.dumps(config))
         plan = self.prepare("ANALYSIS\n只读结果", "--analysis-only")
-        plan["updated_at"] = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+        now = datetime.now(timezone.utc)
+        task = self.start("原基线", "检查", "--wait")
+        pathlib.Path(task["worktree"], "worker.txt").unlink()
+        task["updated_at"] = plan["updated_at"] = (now - timedelta(minutes=40)).isoformat()
+        path = pathlib.Path(task["run_dir"], "state.json")
+        path.write_text(json.dumps(task))
         pathlib.Path(plan["run_dir"], "state.json").write_text(json.dumps(plan))
         preview = json.loads(self.cli("storage"))
         self.assertTrue(preview["low_disk"])
-        self.assertEqual(preview["effective_snapshot_hours"], 2)
+        self.assertEqual(preview["effective_snapshot_hours"], 0.5)
+        self.assertEqual(preview["effective_closed_hours"], 1)
+        self.assertNotIn(task["id"], preview["archive_candidates"])
+        task["updated_at"] = (now - timedelta(minutes=65)).isoformat()
+        path.write_text(json.dumps(task))
+        self.assertIn(task["id"], json.loads(self.cli("storage"))["archive_candidates"])
         self.assertIn(plan["id"], preview["archive_candidates"])
 
     def test_storage_requires_merged_delivery_for_writable_worktree(self):
@@ -2304,6 +2301,10 @@ time.sleep(0.7)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(contents)
         (worktree / "logs/link").symlink_to("../.artifacts/验收记录.txt")
+        stale = dict(first, branch="old")
+        with self.assertRaisesRegex(ValueError, "分支已变更"):
+            storage.archive_details(self.state, stale, module["git"], module["check_worktree"],
+                                    dict(info, headRefName="different", headRefOid=head))
         (worktree / "untracked.txt").write_text("用户未提交文件")
         with self.assertRaisesRegex(ValueError, "未跟踪"):
             storage.archive_details(self.state, first, module["git"], module["check_worktree"], info)
@@ -2505,6 +2506,7 @@ class OrcaHubTests(unittest.TestCase):
             cmd, body = json.loads(self.invoke(*args))
             self.assertIn(agent, cmd)
             self.assertIn("SSH_WAIT", body)
+            self.assertIn("本机 OpenSSH", body)
             self.assertIn("demo", body)
             self.assertNotIn("example.invalid", body)
             self.assertEqual(self.invoke(*args, "--ssh-ready", "missing", success=False), "")

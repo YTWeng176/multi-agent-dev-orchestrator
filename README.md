@@ -21,7 +21,7 @@ flowchart TD
 
 - 总管负责接件、识别项目及原需求、派发和跟进。工作台常驻规则与生命周期 Hook 恢复角色。工具命令不经总管改写。用户要求查看交付材料时，总管可以直接在 VS Code 打开已有文件（`code "文件路径"`），在默认浏览器打开 GitHub PR（`open "PR 链接"`）。需要本机已安装 VS Code，以及 macOS `open` 或 Linux `xdg-open`。
 - 不同需求独立并行，同一需求始终保留负责人、会话 ID 和工作区。补充需求可以先登记，待本轮结束后续接。
-- 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，同稿复用评议，实质修订用 `--review-required`。通常一至两轮，次数只作提醒。收到独立同意，或对已接回的阻断意见取得用户明确决定（`resume <原需求ID> --user-decision --text "用户原话及范围" --wait`）后，由原负责人核对并返回 READY 才能实施。决定只覆盖本轮，不替代实际授权、验收或 PR 评审。
+- 复杂变更先由需求 Agent 与独立评议 Agent 收敛方案，同稿复用评议，实质修订用 `--review-required`。通常一至两轮，次数只作提醒。收到独立同意，或对已接回的阻断意见取得用户明确决定（`resume <原需求ID> --user-decision --text "用户原话及范围" --wait`）后，由原负责人核对，总管确认授权和任务范围后派发。决定只覆盖本轮，不替代实际授权、验收或 PR 评审。
 - 断线后用 `dev-agents list --actionable` 核对待办，补充在成功回执后确认。只读负责人额度异常的切换与原会话恢复见 [总管规则](controller.md#断线与失败恢复)。
 - 每个开发任务以明确 Git 提交为基线，通过独立 worktree 隔离。默认可同时运行 20 个任务，名额在本机共享。
 
@@ -52,7 +52,7 @@ macOS 已安装 iTerm2 时，双击仓库里的 [claude-resume.command](claude-r
 ## 简单任务与恢复
 
 短任务可直接处理，Orca Worker 支持以 `--text "任务说明"` 替代简报文件。进度由 Orca 原生记录，跨会话、遇阻和 PR 交接只补记必要证据。总管普通输入仅补充简短提醒，首次启动及 Claude 恢复时加载协作规则，缺上下文时用 `dev-agents rules`。
-负责人有会话和非空自由文本时保留原文并标记 UNCLASSIFIED，交总管判断，不自动重跑、实施或清空待处理补充。空结果、缺会话、仅有状态无正文仍按原恢复规则处理。评议和正式交付门禁不变。
+负责人有会话和非空自由文本时保留原文并标记 UNCLASSIFIED，总管核对授权与正文后可直接调用 implement，无需 READY。调度器不自动重跑、实施或清空待处理补充。空结果、缺会话、仅有状态无正文仍按原恢复规则处理。评议和正式交付门禁不变。
 
 ## 常用命令
 
@@ -101,9 +101,9 @@ Claude 总管通过 `claude attach` 重连后，新消息和待确认通知跟�
 
 ### 存储生命周期
 
-总管启动时按维护间隔检查一次，常规间隔 24 小时，低磁盘时 1 小时。长期不重开总管时可用 `dev-agents storage` 预览，普通消息不再触发检查。只读快照闲置 24 小时、且原任务及关联任务无待处理内容时可回收；实施工作区通过 `delivery` 登记已验收和评审的 PR 候选，自动查询实际合并状态；也可通过 `close` 直接登记已合并 PR。保留 24 小时且合并版本与已验收提交一致后再回收。回收使用 Git 的普通 worktree remove，保留分支、归档引用、任务记录和会话 ID；续接时按原路径恢复。Git 忽略的日志、测试数据、缓存和验收证据按原相对路径无损移动到任务目录，续接时移回。含未提交修改、未跟踪文件、嵌套 Git 工作区或无任务记录的目录均保留供核查。
+总管启动时按维护间隔检查一次，常规间隔 24 小时，低磁盘时 15 分钟。长期不重开总管时可用 `dev-agents storage` 预览，普通消息不再触发检查。只读快照闲置 24 小时、且原任务及关联任务无待处理内容时可回收；实施工作区通过 `delivery` 登记已验收和评审的 PR 候选，自动查询实际合并状态；也可通过 `close` 直接登记已合并 PR。保留 24 小时且合并版本与已验收提交一致后再回收。回收使用 Git 的普通 worktree remove，保留分支、归档引用、任务记录和会话 ID；续接时按原路径恢复。Git 忽略的日志、测试数据、缓存和验收证据按原相对路径无损移动到任务目录，续接时移回。含未提交修改、未跟踪文件、嵌套 Git 工作区或无任务记录的目录均保留供核查。
 
-未登记交付闭环的历史任务也会按同仓 GitHub 已合并到原任务明确指定的远端基线分支或包含原始基线的主线分支的实际候选提交、或原始基线无新增提交且目录干净的证明归档；只保留本机归档证据，不把归档当成交付验收完成。磁盘低于 20 GiB 时，每小时可触发一次维护，并提前归档闲置超过 2 小时的只读快照（运行中、有待补充或关联需求处理中的任务仍跳过）。阈值可通过 `low_disk_gib` 和 `low_disk_snapshot_hours` 配置。
+未登记交付闭环的历史任务也会按同仓 GitHub 已合并到原任务明确指定的远端基线分支或包含原始基线的主线分支的实际候选提交、或原始基线无新增提交且目录干净的证明归档；只保留本机归档证据，不把归档当成交付验收完成。磁盘可用空间低于 30 GiB 时，只读快照保留 30 分钟，无新增提交且干净的实施工作区和已确认合并的工作区保留 1 小时。运行中、有待补充或关联需求处理中的任务仍跳过。分支变化的历史工作区须同时匹配已合并 PR 的实际分支名和提交。报告的 `dirty_worktrees` 列出因本地修改而跳过的任务 ID。磁盘和只读保留阈值可通过 `low_disk_gib` 和 `low_disk_snapshot_hours` 配置。定时调用 `dev-agents storage --apply --scheduled` 时，建议将系统调度间隔设为 900 秒。
 
 闲置 7 天的任务日志使用 gzip 压缩，`log` 可以继续读取。已读通知在标记已读 30 天后清理，未读消息保留；历史消息的去重水位会随清理更新。以上期限及自动维护开关可在 settings.json 的 `storage_retention` 配置。原生 agy 和 Codex 会话文件独立保留，用于续接原 Agent 会话。
 
@@ -113,7 +113,7 @@ Claude 总管通过 `claude attach` 重连后，新消息和待确认通知跟�
 
 三种本机 Worker 使用同一套资源环境。Claude 实施命令与进程共用一次 PATH 计算；Node 帮助、版本和 watch 参数在解析入口路径前跳过。Orca 原生 Worker 不额外注入代理。
 
-Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。Git archive、tar、zip 的 PATH 入口也纳入调度。轻量命令照常执行，无需修改业务仓库脚本。启用调度时，仅 dev-agents 派发的 Codex 采用非登录工具 shell，继承任务启动环境，避免 macOS 登录配置重排 PATH 后绕过 shim；关闭调度时恢复原有 Codex 参数。
+Agent 并发 (`parallel_jobs`，默认 20) 独立于重型命令名额。新启动或续接的本机 Agent 自动继承资源调度环境，常见 npm/pnpm/yarn 构建、类型检查、测试、lint、依赖安装以及直接执行 TypeScript、Vite build、Vitest run 等 Node CLI 会在运行前取得全局名额。tar、zip 的 PATH 入口也纳入调度。`git archive` 直接使用本机 Git，不占重型任务名额。轻量命令照常执行，无需修改业务仓库脚本。启用调度时，仅 dev-agents 派发的 Codex 采用非登录工具 shell，继承任务启动环境，避免 macOS 登录配置重排 PATH 后绕过 shim；关闭调度时恢复原有 Codex 参数。
 
 默认重型任务上限为 2。系统压力正常且估算可用内存不少于 7 GiB、磁盘不少于 15 GiB 时允许 2 个任务，否则最多 1 个。内存低于 3 GiB、磁盘低于 8 GiB 或系统报告严重内存压力时，暂缓启动新重型任务。正在运行的命令继续执行，资源不足时等待并定期在 stderr 打印原因，释放名额后自动继续。同一个重型命令启动的子进程复用该名额，避免 npm 脚本内部再次排队。读取实际管道标准输入的流式归档消费者直接执行，让占有名额的生产者可继续写入；从普通文件重定向的归档仍进入资源队列。若管道生产端不受调度，使用 `run-heavy -- sh -c ...` 将整条管道接入。自动识别的 Node CLI 保留原进程 PID，名额随该进程退出释放。`dev-agents doctor` 可查看配置、资源快照和当前允许的并发数。
 
@@ -168,7 +168,9 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 
 普通非敏感交互可以用 `dev-agents tty /usr/bin/tty`。macOS 和 Linux 需要系统的 script 工具。它为子进程分配伪终端，保持原沙箱，任务输出仍进入日志。禁止通过此入口提交密码、令牌或验证码。macOS 上 Claude 只读沙箱会拦截本地 openpty，需本地伪终端时用只读 Codex 补证。SSH 菜单使用远端终端，无需本地 tty 包装。
 
-登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
+普通 SSH 直接使用本机 `ssh 目标`，沿用 OpenSSH 的别名、密钥和跳板配置。`dev-agents ssh 目标 命令` 以 BatchMode 调用本机 SSH。`ssh-targets` 仅列出专用堡垒机，普通目标无需登记或加 `--ssh-ready`。主连接未建立不代表普通 SSH 不可用。
+
+专用堡垒机和交互工具的登录在自己的前台终端完成。仅在个人 settings.json 中按需添加以下非敏感配置，路径按本机调整。
 
 ```json
 {
@@ -180,7 +182,7 @@ python3 -m unittest -q test_dev_agents  # 含 OrcaHubTests 和旧任务续接回
 - 用户 → `dev-agents auth-login github` → 工具原生登录 → 通知总管续接原任务。命令只接受预先登记的固定参数和绝对路径，由用户审查并维护。调度器不捕获登录输入输出。登录状态由工具管理，确认其使用系统凭据存储，注意工具自身的明文回退策略。
 - macOS 已授权的只读调查可用 `dev-agents prepare "日志核对" --analysis-only --ssh-ready office --repo 项目路径 --text "核对已授权的只读日志" --wait`。同样适用于 start 和 `dev-agents resume 原ID --ssh-ready office --text "继续原只读取证" --wait`。Orca-Hub 的 worker 也可加 `--ssh-ready office`。Orca 会话中普通 dev-agents 命令缺连接时只回报 SSH_WAIT。已有 Orca Worker 由总管先执行 `./orca-hub ssh-ready office`，成功后由总管通过原 dispatch 续接。
 - ssh-ready 仅检查主连接，不向堡垒机发送测试命令。缺少连接时 macOS 用“终端”打开独立登录窗口，仅在该窗口认证。原调用等待最多 5 分钟，不持有任务锁；同目标并发等待共用一次登录。成功后继续原调用，无驻留监听或历史任务扫描。取消、失败或超时后不自动派发，不重试远端操作；超时请关闭残留登录窗口。主连接有效不保证菜单目标可用。无 GUI 或非 macOS 按以下手动方式登录。Agent 不接收密码和验证码，远程顾问不直接使用本机连接。
-- 用户 → `dev-agents ssh-login office` → SSH 主连接 → 原任务用 `dev-agents ssh office hostname`，菜单模式省略远端命令。先通过可信渠道核对主机指纹并登记到 known_hosts，配置目录下的 ssh_known_hosts 可替代用户文件。忽略用户 SSH 配置。macOS 可选 `--keychain` 使用系统 SSH 的私钥口令管理，不保存堡垒机账号密码或验证码。
+- 用户 → `dev-agents ssh-login office` → SSH 主连接 → 原任务用 `dev-agents ssh office hostname`，菜单模式省略远端命令。先通过可信渠道核对主机指纹并登记到 known_hosts，配置目录下的 ssh_known_hosts 可替代用户文件。仅这些专用堡垒机忽略用户 SSH 配置。macOS 可选 `--keychain` 使用系统 SSH 的私钥口令管理，不保存堡垒机账号密码或验证码。
 - 主连接空闲 30 分钟自动退出，可用 `dev-agents ssh-logout office` 主动关闭。失效后任务不会自动重新认证。服务端需支持连接复用。套接字按本机用户和目标隔离，同用户下的进程可共享，不能隔离不同任务。仅使用已授权的最小权限账号，本机只读沙箱不限制远端写入。不要将凭据放进配置、命令参数或聊天。终端检查用于防误操作，不能抵御同用户恶意进程。
 
 ## Orca 专属总管（可选）

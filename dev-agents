@@ -567,23 +567,26 @@ def ready_plan(plan_job):
         plan = read_state(plan_job)
         if plan.get("purpose") != "requirement" or plan["status"] != "done":
             raise ValueError("需要已完成的 prepare 需求任务")
-        if plan.get("handoff_status") == "UNCLASSIFIED":
-            raise ValueError("自由文本回执仅供核对，需要明确的 READY 任务书")
         if plan.get("analysis_only"):
             raise ValueError("这轮只授权分析；收到实施要求后先续接原需求")
         if pending_notes(plan_job):
             raise ValueError(f"原需求有待处理补充，请先执行 resume {plan_job.name} --pending --wait 续接负责人")
-        if plan.get("handoff_status") == "NEEDS_INPUT":
-            raise ValueError("NEEDS_INPUT：尚有待解决的具体阻断，请查看原负责人回执")
+        handoff = plan.get("handoff_status")
+        if handoff in {"ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"}:
+            raise ValueError(f"{handoff}：请先处理原负责人回执")
         if review_pending(plan):
             raise ValueError("方案尚未完成交叉讨论，当前需要 NEEDS_REVIEW")
         owner_session = plan.get("session_id")
         if not isinstance(owner_session, str) or not owner_session.strip():
             raise ValueError("需求缺少可续接的负责人会话 ID")
         result_path = round_directory(plan_job, plan) / "result.md"
-        decision, _, brief = task_text(result_path).partition("\n")
-        if decision.strip() != "READY" or not brief.strip():
-            raise ValueError(f"需求任务书尚不可实施，状态为 {decision.strip()[:80]!r}，请查看结果")
+        brief = task_text(result_path)
+        if handoff == "READY":
+            brief = brief.partition("\n")[2]
+            if not brief.strip():
+                raise ValueError("任务书为空")
+        elif re.search(r"(?m)^[ \t#*`]*(?:NEEDS_INPUT|NEEDS_REVIEW|ANALYSIS)[*` \t]*(?:[:：]|$)", brief):
+            raise ValueError("回执含待处理状态，请先核对原负责人回执")
         yield plan, owner_session, result_path, brief
 
 
@@ -1256,7 +1259,7 @@ def run_child(job, state, argv, worktree, started, recovery_note=""):
         prompt = (
             "你是这个需求的独立负责人，在只读模式下查证、定范围、写验收条件。"
             "延续本会话里该需求的已确认背景。项目和环境操作沿用目标仓库授权。"
-            "第一行必须恰好是以下状态之一，下一行起写正文，直接输出，省略代码围栏。"
+            "按以下状态交接，状态独占首行。实施任务书可直接写正文。"
             "\nREADY：依据、范围和验收条件齐全，用户已授权实施。正文直接写给实施 Agent，"
             "包含目标、证据、改动边界、验收和交付要求。你的只读工作区仅为调查现场，实施方另有独立工作区，勿把你的本机工作区路径写作实施目标。续接时写本次增量，注明应保留的已确认行为。"
             "\nANALYSIS：用户只要求调查或只要方案。正文写结论、证据和未验证项。"
@@ -1461,7 +1464,7 @@ def collect_result(job, state, outcome):
         decision, _, body = answer.partition("\n")
         decision = decision.strip()
         if decision not in {"READY", "ANALYSIS", "NEEDS_INPUT", "NEEDS_REVIEW"} and outcome.get("session_id"):
-            # 自由文本只能交回总管判断。不能推断为可实施，也不确认消费排队补充。
+            # 自由文本交总管判断，不自动消费排队补充。
             outcome.update(handoff_status="UNCLASSIFIED")
             if any(line.strip() == "NEEDS_REVIEW" for line in body.splitlines()):
                 outcome.update(review_required=True)
@@ -1873,7 +1876,7 @@ def historical_target_branches(repo, state):
     return targets
 
 
-def historical_merged_pr(repo, head, branch, cache, targets):
+def historical_merged_pr(repo, head, branch, cache, targets, *, changed_branch=False):
     if not targets:
         return None
     if repo not in cache:
@@ -1887,13 +1890,16 @@ def historical_merged_pr(repo, head, branch, cache, targets):
         raise ValueError(str(value))
     slug, prs = value
     prs = [pr for pr in prs if pr["baseRefName"] in targets]
-    exact = next((pr for pr in prs if pr["headRefOid"] == head), None)
+    exact = next((pr for pr in prs if pr["headRefOid"] == head
+                  and (not changed_branch or pr["headRefName"] == branch)), None)
     if exact:
         return exact
     candidates = [pr for pr in prs if pr["headRefName"] == branch]
-    if not candidates and branch:
+    if branch and (changed_branch or not candidates):
         candidates = [pr for pr in query_merged_prs(slug, branch)
                       if pr["headRefName"] == branch and pr["baseRefName"] in targets]
+    if changed_branch:
+        return next((pr for pr in candidates if pr["headRefOid"] == head), None)
     for pr in candidates:
         try:
             if git(repo, "merge-base", head, pr["headRefOid"], missing_ok=True) == head:
@@ -1906,15 +1912,16 @@ def historical_merged_pr(repo, head, branch, cache, targets):
 def idle_implementation_proof(state, cache):
     repo, worktree = Path(state["repo"]), Path(state["worktree"])
     check_worktree(repo, worktree)
-    if git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True) != state.get("branch"):
+    branch = git(worktree, "symbolic-ref", "--quiet", "--short", "HEAD", missing_ok=True)
+    if not branch:
         raise ValueError("原工作区分支已变更")
     if git(worktree, "status", "--porcelain=v1", "--untracked-files=normal"):
         raise ValueError("存在未提交修改或未跟踪文件")
     head = git(worktree, "rev-parse", "HEAD")
-    if head == state.get("base_commit"):
+    if head == state.get("base_commit") and branch == state.get("branch"):
         return True, None
-    return False, historical_merged_pr(str(repo), head, state["branch"], cache,
-                                       historical_target_branches(repo, state))
+    return False, historical_merged_pr(str(repo), head, branch, cache,
+                                       historical_target_branches(repo, state), changed_branch=branch != state.get("branch"))
 
 
 def maintenance(args):
@@ -1936,10 +1943,20 @@ def maintenance(args):
             write_state(marker, {"started_at": timestamp()})
         low_disk = storage.low_disk(ROOT)
         snapshot_hours = min(config["snapshot_hours"], config["low_disk_snapshot_hours"]) if low_disk else config["snapshot_hours"]
-        report = {"apply": args.apply, "policy": config, "low_disk": low_disk, "effective_snapshot_hours": snapshot_hours, "archive_candidates": [], "archived": [],
+        closed_hours = 1 if low_disk else config["closed_hours"]
+        report = {"apply": args.apply, "policy": config, "low_disk": low_disk,
+                  "effective_snapshot_hours": snapshot_hours, "effective_closed_hours": closed_hours,
+                  "archive_candidates": [], "archived": [], "dirty_worktrees": [],
                   "historical_merge_candidates": [], "unchanged_base_candidates": [],
                   "newly_closed": [], "skipped": {}, "errors": [], "compressed_logs": 0, "log_bytes_saved": 0}
         reasons = Counter()
+
+        def skip(error):
+            reason = str(error).split("：", 1)[0]
+            reasons[reason] += 1
+            if reason == "存在未提交修改或未跟踪文件":
+                report["dirty_worktrees"].append(state["id"])
+
         records = storage_records()
         merged_cache = {}
         groups = {}
@@ -2007,33 +2024,33 @@ def maintenance(args):
                                     state["delivery_closed"] = closed
                                     write_state(job / "state.json", state)
                         if closed:
-                            if storage.age_hours(closed.get("closed_at")) < config["closed_hours"]:
+                            if storage.age_hours(closed.get("closed_at")) < closed_hours:
                                 reasons["已交付工作区仍在保留期"] += 1
                                 continue
                         else:
-                            if idle < config["closed_hours"]:
+                            if idle < closed_hours:
                                 reasons["实施工作区仍在保留期"] += 1
                                 continue
                             try:
                                 unchanged_base, historical_pr = idle_implementation_proof(state, merged_cache)
                             except (OSError, ValueError, subprocess.SubprocessError) as error:
-                                reasons[str(error).split("：", 1)[0]] += 1
+                                skip(error)
                                 continue
-                            if historical_pr and storage.age_hours(historical_pr["mergedAt"]) < config["closed_hours"]:
+                            if historical_pr and storage.age_hours(historical_pr["mergedAt"]) < closed_hours:
                                 reasons["已合并工作区仍在保留期"] += 1
                                 continue
                             if not unchanged_base and not historical_pr:
                                 reasons["无已合并 PR 或原始基线证明"] += 1
                                 continue
                         restored = (state.get("worktree_archive") or {}).get("restored_at")
-                        if restored and storage.age_hours(restored) < config["closed_hours"]:
+                        if restored and storage.age_hours(restored) < closed_hours:
                             reasons["刚恢复的实施工作区仍在保留期"] += 1
                             continue
                     try:
                         details = storage.archive_details(ROOT, state, git, check_worktree,
                                                           merged_pr=historical_pr, unchanged_base=unchanged_base)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
-                        reasons[str(error).split("：", 1)[0]] += 1
+                        skip(error)
                         continue
                     report["archive_candidates"].append(state["id"])
                     if historical_pr:
@@ -2154,7 +2171,7 @@ def main():
     sub.add_parser("tty", help="为非敏感交互提供独立终端").add_argument("argv", nargs=argparse.REMAINDER)
     for name, help_text in (("ssh-ready", "检查 SSH，必要时打开本人终端并等待"),
                             ("ssh-login", "本机登录 SSH 并保留主连接"), ("ssh-logout", "关闭 SSH 主连接"),
-                            ("ssh", "复用已登录的 SSH 主连接")):
+                            ("ssh", "使用本机 SSH 配置或复用堡垒机主连接")):
         ssh_parser = sub.add_parser(name, help=help_text)
         ssh_parser.add_argument("alias")
         if name == "ssh-login":
@@ -2162,7 +2179,7 @@ def main():
         if name == "ssh":
             ssh_parser.add_argument("remote", nargs=argparse.REMAINDER)
     ops_desk.add_commands(sub)
-    sub.add_parser("ssh-targets", help="仅列出本机登记的 SSH 别名")
+    sub.add_parser("ssh-targets", help="仅列专用堡垒机，普通 SSH 直接使用本机配置")
     sub.add_parser("doctor", help="检查本机 CLI 与保存位置")
     sub.add_parser("rules", help="读取当前总管角色和验收规则")
     notifications = sub.add_parser("notifications", help="查看总管的本机消息记录")

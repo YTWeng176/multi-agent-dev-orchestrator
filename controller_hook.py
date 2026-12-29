@@ -66,15 +66,15 @@ def task_snapshot(actionable=False):
                 item["next"] = "核对失败现场"
             elif item["status"] == "done":
                 handoff = item["handoff"]
-                if handoff == "UNCLASSIFIED":
+                if handoff == "UNCLASSIFIED" and item["analysis_only"]:
                     item["next"] = "核对自由文本回执"
                 elif handoff == "NEEDS_INPUT":
                     item["next"] = "核对阻断"
-                elif handoff == "NEEDS_REVIEW" or (handoff == "READY" and not item["analysis_only"]):
+                elif handoff == "NEEDS_REVIEW" or (handoff in {"READY", "UNCLASSIFIED"} and not item["analysis_only"]):
                     key = "review_round" if handoff == "NEEDS_REVIEW" else "prepared_round"
                     child = children.get((item["id"], key, item["round"]))
                     if not child:
-                        item["next"] = "待评议" if key == "review_round" else "核对授权后实施"
+                        item["next"] = {"NEEDS_REVIEW": "待评议", "UNCLASSIFIED": "核对自由文本回执", "READY": "核对授权后实施"}[handoff]
                     elif not child["closed"] and child["status"] not in {"queued", "preparing", "running"}:
                         item["child"] = child["id"]
                         item["updated"] = max(item["updated"], child["updated"])
